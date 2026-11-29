@@ -1,8 +1,7 @@
-"""Exercise bounded RAM events, static authentication, no-LED startup, and POWERKEY offline.
+"""Exercise bounded RAM events, local auth persistence, no-LED startup, and POWERKEY offline.
 
-All fskv/io APIs throw and every attempted call fails the suite, including swallowed calls.
-The required device_auth module is always synthetic; never read per-device credentials,
-production services, SIM state, or manifests. Mirror checks read only scoped public Lua files.
+Only an isolated synthetic FSKV map is used for the credential capsule; never read per-device
+auth files, production services, SIM state, or manifests. Business queues/logs remain RAM-only.
 Run: python -I tests/verify_device.py --deps server/.wrangler/device-test-deps
 """
 import argparse
@@ -22,7 +21,7 @@ sys.path.insert(0, str(args.deps.resolve()))
 sys.dont_write_bytecode = True  # Keep offline test runs from modifying harness cache files.
 # -I excludes the script directory. Import only this explicit trusted offline harness.
 sys.path.insert(0, str((ROOT / "tests").resolve()))
-from verify_transport import (AUTO_ID, BASE, CA, EPOCH, NEXT_SESSION_ID, PRIVATE_ERROR,
+from verify_transport import (AUTO_ID, BASE, CA, EPOCH, FALLBACK, NEXT_SESSION_ID, PRIVATE_ERROR,
                               SESSION_ID, TOKEN, Harness, OfflineTestCase,
                               assert_private_logs_redacted, auto_id, command, hello,
                               ready_frame, static_auth)
@@ -52,7 +51,7 @@ class DeviceQueueTests(OfflineTestCase):
         self.assertEqual(device.requests, [])
         self.assertEqual(device.sockets, [])
         self.assertFalse(device.journal[b"available"])
-        self.assertIsNone(device.client[b"device_id"])
+        self.assertEqual(device.client[b"device_id"].decode(), AUTO_ID)
         device.online = True
         device.emit("IP_READY")
         self.assertTrue(device.is_ready())
@@ -175,8 +174,28 @@ class DeviceQueueTests(OfflineTestCase):
         self.assertTrue(device.add())
         self.assertEqual(device.queued(), 1)
         self.assertEqual(device.storage_calls, [])
+        self.assertIn(("set", "relay_auth"), device.credential_storage_calls)
 
-    def test_lost_ack_same_boot_reconnect_reuses_exact_id_body_and_static_token(self):
+    def test_event_ack_window_starts_after_asynchronous_tx(self):
+        device = Device(ack_events=False)
+        device.drive()
+        device.tx_immediate = False
+        self.assertTrue(device.add())
+        device.drive()
+        original, = device.messages("event")
+        device.advance(5000)
+        device.socket_event("TX_OK")
+        device.tx_immediate = True
+        device.advance(17000)
+        device.push({"type": "event_ack", "ok": True, "accepted": True,
+                     "event_id": original["event"]["event_id"]})
+        self.assertEqual(device.queued(), 0)
+        device.advance(5000)
+        self.assertEqual(device.messages("event"), [original])
+        self.assertTrue(device.is_ready())
+        self.assertEqual(len(device.requests), 1)
+
+    def test_lost_ack_same_boot_reconnect_reuses_exact_id_body_and_persistent_token(self):
         device = Device(ack_events=False)
         self.assertTrue(device.add())
         device.drive()
@@ -188,7 +207,7 @@ class DeviceQueueTests(OfflineTestCase):
         self.assertTrue(device.run_until(lambda: device.is_ready() and device.queued() == 0))
         self.assertGreaterEqual(len(device.messages("event")), 2)
         self.assertTrue(all(message == original for message in device.messages("event")))
-        self.assertTrue(all(request["headers"]["Authorization"] == "Bearer " + TOKEN for request in device.requests))
+        self.assertTrue(all(request["headers"]["Authorization"] == "Bearer " + device.auth_data["token"] for request in device.requests))
         self.assertEqual(device.auth_requires, 1)
         assert_private_logs_redacted(self, device, "PRIVATE_EVENT_FIXTURE")
 
@@ -228,7 +247,7 @@ class DeviceQueueTests(OfflineTestCase):
         device = Device(online=False)
         for _ in range(5):
             self.assertTrue(device.add())
-        self.assertEqual(device.random_lengths, [12])
+        self.assertEqual(device.random_lengths, [32, 4, 12])
         device.drive()
         device.online = True
         device.emit("IP_READY")
@@ -237,14 +256,23 @@ class DeviceQueueTests(OfflineTestCase):
         self.assertTrue(all(re.fullmatch(r"ev1h-\d{10}-[a-f0-9]{24}", value) for value in ids))
         self.assertEqual(len({value.rsplit("-", 1)[1] for value in ids}), 1)
         self.assertEqual([int(value.split("-")[1]) for value in ids], list(range(1, 6)))
-        self.assertNotIn(32, device.random_lengths, "Authentication must never generate a runtime token")
+        self.assertEqual(device.random_lengths.count(32), 1, "A new unit creates exactly one runtime token")
         blocked = Device(online=False, secure_random=False)
+        blocked.drive()
+        self.assertFalse(blocked.is_ready())
         self.assertFalse(blocked.add())
         self.assertEqual(blocked.queued(), 0)
+        self.assertNotIn(b"relay_auth", blocked.auth_store)
         self.assertEqual(blocked.storage_calls, [])
-        blocked.secure_random = True
-        self.assertTrue(blocked.add())
-        self.assertEqual(blocked.queued(), 1)
+
+        no_nonce = Device(online=False)
+        no_nonce.drive()  # Persist the unique auth capsule before testing event nonce failure.
+        no_nonce.lua.execute(b"crypto.trng=function(length) if length==12 then return nil end return PY_random(length) end")
+        self.assertFalse(no_nonce.add())
+        self.assertEqual(no_nonce.queued(), 0)
+        no_nonce.lua.execute(b"crypto.trng=function(length) return PY_random(length) end")
+        self.assertTrue(no_nonce.add())
+        self.assertEqual(no_nonce.queued(), 1)
 
     def test_boot_sequence_rejects_overflow_before_32bit_integer_wrap(self):
         device = Device(online=False)
@@ -340,6 +368,84 @@ class DeviceQueueTests(OfflineTestCase):
         self.assertEqual(len(device.messages("event")), 1)
         self.assertEqual(device.sms_calls, [])
 
+    def test_upgrade_failure_uses_backup_with_the_existing_pairing_and_event_queue(self):
+        device = Device(fallback=FALLBACK, auth=static_auth())
+        capsule = device.auth_store[b"relay_auth"]
+        device.handshakes["device.example.test"] = "404"
+        self.assertTrue(device.add())
+        device.drive()
+
+        self.assertTrue(device.is_ready())
+        self.assertEqual(device.ms, 0)
+        self.assertEqual(device.connects, [("device.example.test", 443, False), ("backup.example.test", 443, False)])
+        self.assertEqual([request["headers"]["Host"] for request in device.requests],
+                         ["device.example.test", "backup.example.test"])
+        for field in ("Authorization", "X-Relay-Identity-Type", "X-Relay-Identity-Value", "X-Relay-Claim-Code"):
+            self.assertEqual(device.requests[0]["headers"][field], device.requests[1]["headers"][field])
+        self.assertTrue(device.raw_tx[1].startswith(b"GET /other/api/v1/device/ws?"))
+        self.assertEqual([config["ca"] for config in device.tls_configs], [CA, CA])
+        self.assertEqual(device.auth_store[b"relay_auth"], capsule)
+        self.assertNotIn(("set", "relay_auth"), device.credential_storage_calls)
+        self.assertEqual(json.loads(capsule)["url"], BASE)
+        self.assertEqual(len(device.messages("event")), 1)
+        self.assertEqual(device.queued(), 0)
+        request = device.lua.eval(b'require("util_ws").request')
+        self.assertIsNone(request(device.client, b"https://unconfigured.example.test"))
+        device.advance(60000)
+        self.assertEqual(len(device.connects), 2, "A healthy backup stays connected")
+        assert_private_logs_redacted(self, device)
+
+    def test_backup_session_loss_replays_sms_result_through_primary_without_resending(self):
+        device = Device(fallback=FALLBACK)
+        device.unreachable_hosts.add("device.example.test")
+        device.drive()
+        self.assertTrue(device.is_ready())
+        self.assertEqual([host for host, _, _ in device.connects], ["device.example.test", "backup.example.test"])
+        device.advance(60000)  # Successful p/q on the backup starts a new pair of attempts on its next failure.
+        device.unreachable_hosts.clear()
+        value = command(session_id=device.session_id)
+        device.receive(value, over_ws=True)
+        device.emit("SMS_SENT", True)
+        self.assertTrue(device.record(value["id"])["pending"])
+        device.ack_results = True
+        device.advance(20000)
+
+        self.assertTrue(device.is_ready())
+        self.assertEqual([host for host, _, _ in device.connects],
+                         ["device.example.test", "backup.example.test", "device.example.test"])
+        self.assertFalse(device.record(value["id"])["pending"])
+        self.assertEqual(len(device.messages("command_result")), 2)
+        device.receive(value, over_ws=True)
+        device.receive({**value, "session_id": device.session_id}, over_ws=True)
+        self.assertEqual(len(device.sms_calls), 1)
+        assert_private_logs_redacted(self, device)
+
+    def test_rx_buffer_allocation_failure_retries_without_creating_sockets(self):
+        device = Device()
+        device.lua.execute(b"""
+            local create = zbuff.create
+            local failures = 2
+            zbuff.create = function(size)
+                if failures > 0 then
+                    failures = failures - 1
+                    return nil, "memory not enough"
+                end
+                return create(size)
+            end
+        """)
+        self.assertTrue(device.add())
+        device.drive()
+        for attempt in range(2):
+            with self.subTest(attempt=attempt + 1):
+                self.assertEqual(len(device.sockets), 0)
+                self.assertEqual(device.transport[b"last_error"], b"rx_alloc")
+                self.assertEqual(device.queued(), 1)
+            device.advance(device.next_deadline() - device.ms)
+        self.assertTrue(device.is_ready())
+        self.assertEqual(len(device.sockets), 1)
+        self.assertEqual(len(device.messages("event")), 1)
+        self.assertEqual(device.queued(), 0)
+
     def test_ca_override_shared_by_event_and_result_reconnections(self):
         override = re.search(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", CA, re.S).group(0) + b"\n"
         device = Device(ca=override, ack_events=False)
@@ -380,180 +486,277 @@ class DeviceQueueTests(OfflineTestCase):
         assert_private_logs_redacted(self, device, "PRIVATE_EVENT_FIXTURE")
 
 
-class StaticAuthenticationTests(OfflineTestCase):
-    def test_required_static_auth_prepares_exact_ws_client_and_never_generates_credentials(self):
-        for token in (TOKEN, "Z" * 43):
-            with self.subTest(static_token=True):
-                device = Device(auth=static_auth(token=token))
-                self.assertIsNone(device.client[b"device_id"])
-                self.assertIsNone(device.client[b"token"])
-                device.drive()
-                self.assertTrue(device.is_ready())
-                self.assertEqual(device.auth_requires, 1)
-                self.assertTrue(device.client[b"device_id"].decode() == AUTO_ID)
-                headers = device.requests[0]["headers"]
-                self.assertTrue(headers["Authorization"] == "Bearer " + token)
-                self.assertEqual(headers["X-Relay-Identity-Type"], "imei")
-                self.assertTrue(headers["X-Relay-Identity-Value"] == "012345678901234")
-                self.assertNotIn(32, device.random_lengths)
-                assert_private_logs_redacted(self, device, token)
+class CredentialPersistenceTests(OfflineTestCase):
+    def test_main_with_luatos_rom_libraries_reaches_pending_enrollment(self):
+        device = Harness(mode="main", rom_libraries=True, handshake="202")
+        self.assertEqual(device.lua.eval(b"type(fskv), type(json)"), (b"userdata", b"userdata"))
+        device.drive()
+        self.assertTrue(device.transport[b"enrollment_pending"])
+        self.assertEqual(len(device.requests), 1)
+        self.assertEqual(device.credential_storage_calls,
+                         ["init", ("get", "relay_auth"), "iter", "next", ("set", "relay_auth"), ("get", "relay_auth")])
+        self.assertEqual(device.frames, [])
+        self.assertEqual(device.queue_status()["queued"], 1)
+        self.assert_private_capsule(device)
+
+    def test_common_firmware_generates_distinct_credentials_and_persists_only_auth_capsule(self):
+        devices = [Device(), Device()]
+        for device in devices:
+            device.drive()
+            self.assertTrue(device.is_ready())
+            self.assertEqual(device.auth_requires, 1)
+            self.assertEqual(device.client[b"device_id"].decode(), AUTO_ID)
+            self.assertEqual(device.requests[0]["headers"]["X-Relay-Identity-Type"], "imei")
+            self.assertEqual(device.requests[0]["headers"]["X-Relay-Identity-Value"], "012345678901234")
+            self.assertEqual(device.requests[0]["headers"]["X-Relay-Claim-Code"], device.auth_data["pairing_code"])
+            self.assertRegex(device.auth_data["pairing_code"], r"^[0-9]{8}$")
+            self.assertEqual(device.credential_storage_calls,
+                ["init", ("get", "relay_auth"), "iter", "next", ("set", "relay_auth"), ("get", "relay_auth")])
+            self.assertEqual(set(device.auth_store), {b"relay_auth"})
+            self.assertEqual(device.source_reads.count("device_auth"), 0)
+            self.assertEqual(device.storage_calls, [], "Business queues and logs remain RAM-only")
+            self.assert_private_capsule(device)
+        self.assertNotEqual(devices[0].auth_data["token"], devices[1].auth_data["token"])
+        self.assertNotEqual(devices[0].auth_data["pairing_code"], devices[1].auth_data["pairing_code"])
         self.assertEqual(auto_id("imei", "012345678901234"), AUTO_ID)
 
-    def test_canonical_server_url_must_equal_static_binding(self):
-        canonical = Device(base="https://DEVICE.EXAMPLE.TEST:443/prefix///")
-        canonical.drive()
-        self.assertTrue(canonical.is_ready())
-        self.assertEqual(canonical.client[b"base"].decode(), BASE)
-        self.assertEqual(canonical.connects, [("device.example.test", 443, False)])
-        for changes in ({"base": "https://other.example.test"},
-                        {"auth": static_auth(server_url=BASE + "/")},
-                        {"auth": static_auth(server_url="https://DEVICE.EXAMPLE.TEST:443/prefix")},
-                        {"base": "http://device.example.test"}, {"base": "https://127.0.0.1"},
-                        {"base": "https://user@device.example.test"}, {"base": BASE + "?bad=1"},
-                        {"base": BASE + "#fragment"}, {"base": BASE + "\\evil"},
-                        {"base": "https://device.example.test:0"}, {"ca": b"not-a-certificate"}):
-            with self.subTest(unsafe_url_or_ca=True):
-                device = Device(**changes)
-                self.assertTrue(device.add())
-                device.drive()
-                self.assertFalse(device.is_ready())
-                self.assertEqual(device.requests, [])
-                self.assertEqual(device.sockets, [])
-                self.assertEqual(device.queued(), 1)
-                assert_private_logs_redacted(self, device)
+    def assert_private_capsule(self, device):
+        capsule = json.loads(device.auth_store[b"relay_auth"])
+        self.assertEqual(capsule["version"], 1)
+        self.assertEqual(capsule["url"], BASE)
+        self.assertEqual(capsule["identity_type"], device.auth_data["identity_type"])
+        self.assertEqual(capsule["identity_value"], device.auth_data["identity_value"])
+        self.assertEqual(capsule["token"], device.auth_data["token"])
+        self.assertEqual(capsule["pairing_code"], device.auth_data["pairing_code"])
+        assert_private_logs_redacted(self, device, capsule["token"])
 
-    def test_invalid_or_missing_static_fields_fail_closed_without_aliases_or_regeneration(self):
-        invalid = [None, False, 123, "not-a-table", {}]
-        for key in ("server_url", "identity_type", "identity_value", "token"):
-            invalid.append({name: value for name, value in static_auth().items() if name != key})
-        for value in ("", "x" * 42, "x" * 44, "?" * 43, "汉" * 43, "x" * 42 + " ", "x\r\nInjected: yes"):
-            invalid.append(static_auth(token=value))
-        for field, value in (("identity_type", "IMEI"), ("identity_type", "imsi"),
-                             ("identity_type", "imei\r\nInjected: yes"), ("identity_value", "000000000000000"),
-                             ("identity_value", "123"), ("identity_value", " 012345678901234 "),
-                             ("identity_value", 123456789012345)):
-            invalid.append(static_auth(**{field: value}))
-        aliases = static_auth()
-        aliases["token43"] = aliases.pop("token")
-        invalid.append(aliases)
-        for index, auth in enumerate(invalid):
-            with self.subTest(invalid_static_fixture=index):
-                device = Device(auth=auth)
-                self.assertTrue(device.add())
-                device.drive()
-                self.assertFalse(device.is_ready())
-                self.assertEqual(device.requests, [])
-                self.assertEqual(device.sockets, [])
-                self.assertEqual(device.imei_reads + device.sn_reads, 0)
-                self.assertEqual(device.auth_requires, 1)
-                self.assertNotIn(32, device.random_lengths)
-                self.assertEqual(device.queued(), 1)
-                assert_private_logs_redacted(self, device)
-
-    def test_missing_required_module_raises_without_reading_secret_or_storage(self):
-        device = Harness()
-        def missing_module():
-            raise RuntimeError("Synthetic missing required module")
-        device.lua.globals()[b"PY_auth"] = missing_module
-        with self.assertRaises(RuntimeError):
-            device.lua.eval(b'require("util_notify")')
-        self.assertEqual(device.requests, [])
-        self.assertEqual(device.storage_calls, [])
-        self.assertNotIn("device_auth", device.source_reads)
-        self.assertNotIn(32, device.random_lengths)
-
-    def test_actual_modem_identity_mismatch_never_connects_or_falls_back(self):
-        for options in ({"imei": "999999999999999"}, {"imei": None}, {"imei": "000000000000000"},
-                        {"imei": "invalid"}, {"imei": "01234567890123"}):
-            with self.subTest(identity_unmatched=True):
-                device = Device(**options)
-                self.assertTrue(device.add())
-                device.drive()
-                device.advance(5000)
-                device.advance(10000)
-                self.assertFalse(device.is_ready())
-                self.assertEqual(device.requests, [])
-                self.assertEqual(device.sockets, [])
-                self.assertEqual(device.sn_reads, 0, "Static IMEI selection must never silently fall back to SN")
-                self.assertEqual(device.queued(), 1)
-                self.assertNotIn(32, device.random_lengths)
-                assert_private_logs_redacted(self, device, "999999999999999")
-        sn = Device(auth=static_auth(identity_type="sn", identity_value="SN-001"), sn="SN-OTHER")
-        sn.drive()
-        self.assertFalse(sn.is_ready())
-        self.assertEqual(sn.imei_reads, 0)
-        self.assertEqual(sn.requests, [])
-
-    def test_only_expected_identity_is_retried_and_actual_imei_sn_are_normalized(self):
-        waiting = Device(imei=None)
-        waiting.drive()
-        self.assertFalse(waiting.is_ready())
-        self.assertEqual(waiting.sn_reads, 0)
-        waiting.imei = " 012345678901234\r\n"
-        self.assertTrue(waiting.run_until(waiting.is_ready))
-        self.assertEqual(waiting.requests[0]["headers"]["X-Relay-Identity-Value"], "012345678901234")
-        sn_auth = static_auth(identity_type="sn", identity_value="SN-001")
-        sn = Device(auth=sn_auth, sn="  sn-001\r\n")
-        sn.drive()
-        self.assertTrue(sn.is_ready())
-        self.assertEqual(sn.imei_reads, 0)
-        self.assertEqual(sn.client[b"device_id"].decode(), auto_id("sn", "SN-001"))
-        self.assertEqual(sn.requests[0]["headers"]["X-Relay-Identity-Value"], "SN-001")
-        malformed = Device(auth=static_auth(identity_type="sn", identity_value="sn-001"))
-        malformed.drive()
-        self.assertFalse(malformed.is_ready(), "Provisioned identity must already be canonical")
-        assert_private_logs_redacted(self, sn, "SN-001")
-
-    def test_modem_read_exception_is_sanitized_and_reconnect_rechecks_identity(self):
-        device = Device()
-        device.identity_exception = True
-        device.drive()
-        self.assertFalse(device.is_ready())
-        self.assertEqual(device.requests, [])
-        assert_private_logs_redacted(self, device)
-        device.identity_exception = False
-        self.assertTrue(device.run_until(device.is_ready))
-        reads = device.imei_reads
-        device.imei = "999999999999999"
-        device.push(b"", opcode=8)
-        device.advance(5000)
-        device.advance(10000)
-        self.assertFalse(device.is_ready())
-        self.assertGreater(device.imei_reads, reads)
-        self.assertEqual(len(device.requests), 1)
-        self.assertNotIn(32, device.random_lengths)
-
-    def test_static_or_runtime_client_tampering_never_regenerates_or_retargets(self):
-        for target, field, value in (("auth", "token", "Z" * 43), ("auth", "server_url", "https://other.example.test"),
-                                     ("auth", "identity_value", "999999999999999"),
-                                     ("client", "token", "Z" * 43), ("config", "SERVER_URL", "https://other.example.test")):
-            with self.subTest(target=target, field=field):
-                device = Device(ack_events=False)
-                self.assertTrue(device.add())
-                device.drive()
-                table = device.auth if target == "auth" else device.client if target == "client" else device.cfg
-                table[field.encode()] = value.encode()
-                device.emit("DEVICE_TRANSPORT_WAKE")
-                device.notify.init()
-                device.advance(300000)
-                self.assertFalse(device.is_ready())
-                self.assertEqual(len(device.requests), 1)
-                self.assertEqual(device.auth_requires, 1)
-                self.assertEqual(device.queued(), 1)
-                self.assertNotIn(32, device.random_lengths)
-                assert_private_logs_redacted(self, device, value if field == "token" else "999999999999999")
-
-    def test_fixed_token_and_auto_id_are_same_across_restart_but_no_ram_state_is_restored(self):
-        old = Device(ack_events=False)
-        self.assertTrue(old.add())
-        old.drive()
-        restarted = Device(session_id=NEXT_SESSION_ID)
+    def test_same_device_restart_reuses_token_but_drops_ram_queues(self):
+        first = Device(ack_events=False)
+        self.assertTrue(first.add())
+        first.drive()
+        capsule = first.auth_store[b"relay_auth"]
+        restarted = Device(session_id=NEXT_SESSION_ID, auth_store=first.auth_store)
         restarted.drive()
-        self.assertEqual(old.requests[0]["device_id"], restarted.requests[0]["device_id"])
-        self.assertTrue(old.requests[0]["headers"]["Authorization"] == restarted.requests[0]["headers"]["Authorization"])
+        self.assertTrue(restarted.is_ready())
+        self.assertEqual(first.auth_data["token"], restarted.auth_data["token"])
+        self.assertEqual(first.requests[0]["device_id"], restarted.requests[0]["device_id"])
         self.assertEqual(restarted.messages("event"), [])
         self.assertEqual(restarted.queued(), 0)
-        self.assertEqual(restarted.storage_calls, [])
+        self.assertEqual(restarted.auth_store[b"relay_auth"], capsule)
+        self.assertEqual(restarted.credential_storage_calls, ["init", ("get", "relay_auth")])
+        self.assertEqual(restarted.random_lengths, [16, 4], "Existing credentials do not regenerate token or pairing code")
+
+    def test_sn_credential_survives_restart_with_readable_imei(self):
+        first = Device(imei=None)
+        first.drive()
+        restarted = Device(auth_store=dict(first.auth_store), session_id=NEXT_SESSION_ID, rom_libraries=True)
+        restarted.drive()
+        self.assertTrue(restarted.is_ready())
+        self.assertEqual(restarted.requests[0]["device_id"], first.requests[0]["device_id"])
+        self.assertEqual(restarted.auth_store, first.auth_store)
+        self.assertEqual(restarted.credential_storage_calls, ["init", ("get", "relay_auth")])
+
+    def test_stored_identity_unavailable_retries_without_reopening_fskv(self):
+        for kind in ("imei", "sn"):
+            with self.subTest(identity_type=kind):
+                first = Device(imei=None) if kind == "sn" else Device()
+                first.drive()
+                restarted = Device(auth_store=dict(first.auth_store), **{kind: None})
+                restarted.drive()
+                restarted.advance(5000)
+                self.assertFalse(restarted.is_ready())
+                self.assertEqual(restarted.requests, [])
+                self.assertEqual(restarted.credential_storage_calls, ["init", ("get", "relay_auth")])
+                setattr(restarted, kind, getattr(first, kind))
+                self.assertTrue(restarted.run_until(restarted.is_ready))
+                self.assertEqual(restarted.requests[0]["device_id"], first.requests[0]["device_id"])
+                self.assertEqual(restarted.auth_store, first.auth_store)
+                self.assertEqual(restarted.credential_storage_calls, ["init", ("get", "relay_auth")])
+
+    def test_identity_preference_and_stored_identity_binding_fail_closed(self):
+        sn = Device(imei="bad-imei", sn="  sn-001 ")
+        sn.drive()
+        self.assertTrue(sn.is_ready())
+        self.assertEqual(sn.auth_data["identity_type"], "sn")
+        self.assertEqual(sn.auth_data["identity_value"], "SN-001")
+        self.assertEqual(sn.imei_reads, 1)
+        self.assertGreater(sn.sn_reads, 0)
+        self.assertEqual(sn.requests[0]["headers"]["X-Relay-Identity-Value"], "SN-001")
+
+        frozen = Device(auth_store=sn.auth_store, imei="012345678901234", sn="SN-OTHER")
+        frozen.drive()
+        self.assertFalse(frozen.is_ready())
+        self.assertEqual(frozen.requests, [])
+        self.assertEqual(frozen.auth_store, sn.auth_store)
+        self.assertEqual(frozen.auth_requires, 1)
+        frozen.sn = "SN-001"
+        frozen.advance(5000)
+        self.assertFalse(frozen.is_ready())
+        self.assertEqual(frozen.requests, [])
+        self.assertEqual(frozen.credential_storage_calls, ["init", ("get", "relay_auth")])
+
+        unavailable = Device(imei=None, sn=None)
+        unavailable.drive()
+        self.assertFalse(unavailable.is_ready())
+        self.assertEqual(unavailable.requests, [])
+        self.assertEqual(unavailable.credential_storage_calls, [])
+
+    def test_bad_scope_or_capsule_never_rewrites_existing_auth(self):
+        capsule = {"version": 1, "url": BASE, "identity_type": "imei", "identity_value": "012345678901234",
+                   "token": TOKEN, "pairing_code": "01234567"}
+        for raw in (b"not-json", json.dumps({**capsule, "url": "https://other.example.test"}).encode(),
+                    json.dumps({**capsule, "identity_value": "999999999999999"}).encode(),
+                    json.dumps({**capsule, "pairing_code": "ABCDEFGH"}).encode()):
+            with self.subTest(bad_capsule=True):
+                store = {b"relay_auth": raw}
+                device = Device(auth_store=store)
+                original = store[b"relay_auth"]
+                device.drive()
+                self.assertFalse(device.is_ready())
+                self.assertEqual(device.requests, [])
+                self.assertEqual(store[b"relay_auth"], original)
+                self.assertNotIn(("set", "relay_auth"), device.credential_storage_calls)
+                self.assertNotIn(32, device.random_lengths)
+                assert_private_logs_redacted(self, device, TOKEN)
+
+    def test_fskv_init_write_readback_and_key_enumeration_fail_closed(self):
+        cases = ["init_false", "init_error", "get_error", "iter_unavailable", "iter_error", "next_error", "set_false", "set_error", "readback_mismatch"]
+        for mode in cases:
+            with self.subTest(fskv_mode=mode):
+                device = Device(fskv_mode=mode)
+                device.drive()
+                self.assertFalse(device.is_ready())
+                self.assertEqual(device.requests, [])
+                self.assertEqual(device.storage_calls, [])
+                if mode not in ("init_false", "init_error", "get_error"):
+                    self.assertIn("relay_auth", " ".join(str(op) for op in device.credential_storage_calls))
+                assert_private_logs_redacted(self, device, TOKEN)
+
+        unreadable = Device(auth_store={b"relay_auth": b"private-value"}, fskv_mode="get_nil")
+        unreadable.drive()
+        self.assertFalse(unreadable.is_ready())
+        self.assertEqual(unreadable.requests, [])
+        self.assertNotIn(("set", "relay_auth"), unreadable.credential_storage_calls)
+        self.assertEqual(unreadable.auth_store[b"relay_auth"], b"private-value")
+
+    def test_upgrade_pending_preserves_queue_and_does_not_send_business_event(self):
+        device = Device(handshake="202", ack_events=True)
+        self.assertTrue(device.add())
+        device.drive()
+        self.assertFalse(device.is_ready())
+        self.assertTrue(device.transport[b"enrollment_pending"])
+        self.assertEqual(device.transport[b"last_error"], b"enrollment_pending")
+        self.assertEqual(device.queued(), 1)
+        self.assertEqual(device.frames, [])
+        self.assertEqual(device.sms_calls, [])
+        self.assertIn("设备登记待管理员批准", " ".join(str(value) for _, values in device.logs for value in values))
+        self.assert_private_capsule(device)
+
+    def test_pending_enrollment_retries_the_entry_that_returned_202(self):
+        for primary_reachable in (True, False):
+            with self.subTest(primary_reachable=primary_reachable):
+                device = Device(handshake="202", fallback=FALLBACK)
+                waiting_host = "device.example.test" if primary_reachable else "backup.example.test"
+                if not primary_reachable:
+                    device.unreachable_hosts.add("device.example.test")
+                self.assertTrue(device.add())
+                device.drive()
+                capsule = device.auth_store[b"relay_auth"]
+                self.assertTrue(device.transport[b"enrollment_pending"])
+                attempts = len(device.connects)
+                device.advance(device.next_deadline() - device.ms)
+                self.assertEqual(device.connects[attempts:], [(waiting_host, 443, False)])
+                self.assertEqual(device.frames, [])
+                self.assertEqual(device.queued(), 1)
+                self.assertTrue(all(sock["closed"] for sock in device.sockets))
+
+                device.handshake = "valid"
+                self.assertTrue(device.run_until(lambda: device.is_ready() and device.queued() == 0))
+                self.assertEqual([request["headers"]["Host"] for request in device.requests], [waiting_host] * 3)
+                self.assertEqual(device.auth_store[b"relay_auth"], capsule)
+                self.assertEqual(device.credential_storage_calls.count(("set", "relay_auth")), 1)
+
+    def test_pending_then_approved_reconnect_reuses_capsule_and_flushes_only_after_hello(self):
+        device = Device(handshake="202", ack_events=True)
+        self.assertTrue(device.add())
+        device.drive()
+        capsule = device.auth_store[b"relay_auth"]
+        headers = device.requests[0]["headers"]
+        self.assertFalse(device.is_ready())
+        device.advance(20000)
+        self.assertGreaterEqual(len(device.requests), 2)
+        self.assertEqual(device.frames, [])
+        self.assertEqual(device.queued(), 1)
+        device.handshake = "valid"
+        self.assertTrue(device.run_until(lambda: device.is_ready() and device.queued() == 0))
+        self.assertFalse(device.transport[b"enrollment_pending"])
+        self.assertEqual(len(device.messages("ready")), 1)
+        self.assertEqual(len(device.messages("event")), 1)
+        self.assertEqual(device.auth_store[b"relay_auth"], capsule)
+        self.assertEqual(device.credential_storage_calls.count(("set", "relay_auth")), 1)
+        self.assertTrue(all(request["headers"]["Authorization"] == headers["Authorization"]
+                            and request["headers"]["X-Relay-Claim-Code"] == headers["X-Relay-Claim-Code"]
+                            for request in device.requests))
+        self.assertEqual(device.sms_calls, [])
+        self.assert_private_capsule(device)
+
+    def test_other_fskv_values_are_never_read_changed_or_logged(self):
+        legacy = {b"legacy.events": b"PRIVATE_LEGACY_QUEUE", b"legacy.commands": b"PRIVATE_LEGACY_COMMANDS"}
+        device = Device(auth_store=dict(legacy))
+        device.drive()
+        self.assertTrue(device.is_ready())
+        for key, value in legacy.items():
+            self.assertEqual(device.auth_store[key], value)
+        self.assertEqual([op for op in device.credential_storage_calls if isinstance(op, tuple)],
+                         [("get", "relay_auth"), ("set", "relay_auth"), ("get", "relay_auth")])
+        self.assertEqual(device.storage_calls, [])
+        assert_private_logs_redacted(self, device, *[value.decode() for value in legacy.values()])
+
+    def test_pairing_sampler_preserves_unsigned_32bit_values_and_leading_zeroes(self):
+        for sample in (0, 1, 2147483648, 4199999999):
+            with self.subTest(sample=sample):
+                device = Device(random_chunks={4: [sample.to_bytes(4, "big")]})
+                device.drive()
+                self.assertTrue(device.is_ready())
+                self.assertEqual(device.auth_data["pairing_code"], f"{sample % 100000000:08d}")
+        retry = Device(random_chunks={4: [(4200000000).to_bytes(4, "big"), b"\x00\x00\x00\x07"]})
+        retry.drive()
+        self.assertTrue(retry.is_ready())
+        self.assertEqual(retry.auth_data["pairing_code"], "00000007")
+        self.assertEqual(retry.random_lengths[:3], [32, 4, 4])
+
+    def test_pairing_sampler_and_key_scan_are_bounded_and_failure_is_sticky(self):
+        for options in ({"random_chunks": {4: [b"\xff" * 4] * 16}},
+                        {"auth_store": {f"legacy-{index:04}".encode(): b"PRIVATE_LEGACY" for index in range(1025)}}):
+            with self.subTest(options=list(options)):
+                device = Device(**options)
+                device.drive()
+                calls = list(device.credential_storage_calls)
+                random_calls = list(device.random_lengths)
+                device.advance(300000)
+                self.assertFalse(device.is_ready())
+                self.assertEqual(device.requests, [])
+                self.assertNotIn(("set", "relay_auth"), calls)
+                self.assertLessEqual(calls.count("next"), 1025)
+                self.assertEqual(device.credential_storage_calls, calls)
+                self.assertEqual(device.random_lengths, random_calls)
+                assert_private_logs_redacted(self, device, "PRIVATE_LEGACY")
+
+    def test_invalid_runtime_url_tampering_never_sends_credential(self):
+        device = Device()
+        device.drive()
+        self.assertTrue(device.is_ready())
+        credential = device.auth_store[b"relay_auth"]
+        device.cfg[b"SERVER_URL"] = b"https://other.example.test"
+        device.emit("DEVICE_TRANSPORT_WAKE")
+        device.advance(300000)
+        self.assertFalse(device.is_ready())
+        self.assertEqual(len(device.requests), 1)
+        self.assertEqual(device.auth_store[b"relay_auth"], credential)
+        self.assertEqual(device.credential_storage_calls.count(("set", "relay_auth")), 1)
+        assert_private_logs_redacted(self, device, TOKEN)
+
+
 
 
 class NoLedRegressionTests(OfflineTestCase):
@@ -589,6 +792,7 @@ class NoLedRegressionTests(OfflineTestCase):
                 self.assertEqual(device.requests, [])
                 self.assertEqual(device.sockets, [])
                 self.assertEqual(device.sms_calls, [])
+                self.assertIn(("set", "relay_auth"), device.credential_storage_calls)
                 assert_private_logs_redacted(self, device)
 
     def test_main_wss_ready_upload_results_sms_and_reconnect_work_without_gpio(self):
@@ -602,7 +806,7 @@ class NoLedRegressionTests(OfflineTestCase):
         self.assert_no_gpio(device)
         device.tx_immediate = False
         device.push(hello())
-        self.assertEqual(device.messages("ready"), [ready_frame()])
+        self.assertEqual(device.messages("ready"), [ready_frame(client_version="1.1.5")])
         self.assertFalse(device.transport[b"ready"])
         self.assertEqual(device.ws_ready_events, [])
         self.assert_no_gpio(device)
@@ -749,12 +953,67 @@ class NoLedRegressionTests(OfflineTestCase):
 
 
 class StartupAndSourceTests(OfflineTestCase):
-    def test_real_main_startup_receive_send_ack_reconnect_and_timeout_make_zero_storage_calls(self):
+    def test_apn_override_precedes_network_setup_and_reports_the_configured_variant(self):
+        cases = (
+            (None, None, False, None),
+            (b"", None, False, None),
+            (b"invalid apn", None, False, None),
+            (b"3gnet", b"3gnet.MNC001.MCC460.GPRS", False, "APN 已登记"),
+            (b"3gnet", b"3gwap.MNC001.MCC460.GPRS", True, "登记 APN 与配置不一致"),
+        )
+        for apn, registered, reject, expected_log in cases:
+            with self.subTest(apn=apn, registered=registered):
+                def setup(device):
+                    device.cfg[b"APN"] = apn
+                    device.lua.globals()[b"APN_READBACK"] = registered
+                    device.lua.globals()[b"APN_REJECT"] = reject
+                    device.lua.execute(b"""
+                        NETWORK_CALLS = {}
+                        mobile.apn = function(...)
+                            if select("#", ...) == 0 then
+                                table.insert(NETWORK_CALLS, {"read"})
+                                return APN_READBACK
+                            end
+                            assert(not socket.adapter(socket.LWIP_GP))
+                            table.insert(NETWORK_CALLS, {"set", ...})
+                            if APN_REJECT then return false end
+                        end
+                        socket.setDNS = function() table.insert(NETWORK_CALLS, {"dns"}) end
+                        mobile.setAuto = function() table.insert(NETWORK_CALLS, {"auto"}) end
+                    """)
+
+                device = Harness(mode="main", online=False, ack_events=True, before_main=setup, fallback=FALLBACK)
+                if reject:
+                    device.unreachable_hosts.add("device.example.test")
+                expected = [["dns"], ["dns"], ["auto"]]
+                if expected_log:
+                    expected.insert(0, ["set", 0, 1, "3gnet", "", "", 1, 0])
+                calls = device.lua.globals()[b"NETWORK_CALLS"]
+                self.assertEqual(device.python(calls), expected)
+                device.drive()
+                device.online = True
+                for _ in range(2):
+                    device.emit("IP_READY", "10.0.0.2", 1)
+                if expected_log:
+                    expected += [["read"], ["read"]]
+                self.assertEqual(device.python(calls), expected)
+                self.assertTrue(device.transport[b"ready"])
+                version = "1.1.5-3gnet" if expected_log else "1.1.5"
+                self.assertEqual(device.messages("ready"), [ready_frame(client_version=version)])
+                if reject:
+                    self.assertEqual([host for host, _, _ in device.connects],
+                                     ["device.example.test", "backup.example.test"])
+                messages = [row[1] for _, row in device.logs if row[0] == "main" and len(row) > 1]
+                if expected_log:
+                    self.assertEqual(messages.count(expected_log), 1)
+                self.assertEqual("APN 申请失败" in messages, reject)
+
+    def test_real_main_startup_receive_send_ack_reconnect_and_timeout_keep_business_ram_only(self):
         device = Harness(mode="main", ack_events=True, ack_results=True)
-        self.assertEqual(device.lua.globals()[b"VERSION"], b"1.0.6")
+        self.assertEqual(device.lua.globals()[b"VERSION"], b"1.1.5")
         device.drive()
         self.assertTrue(device.transport[b"ready"])
-        self.assertEqual(device.messages("ready"), [ready_frame()])
+        self.assertEqual(device.messages("ready"), [ready_frame(client_version="1.1.5")])
         self.assertEqual(device.messages("event")[0]["event"]["type"], "device.boot")
         device.lua.globals()[b"NEW_SMS"](b"10086", b"PRIVATE_INBOUND_FIXTURE", device.table({"year": 26, "mon": 11,
                                                                                                "day": 20, "hour": 8, "min": 9, "sec": 10}))
@@ -783,25 +1042,30 @@ class StartupAndSourceTests(OfflineTestCase):
         device.receive(command("blocked", session_id=device.session_id), over_ws=True)
         self.assertEqual(device.record("blocked")["error"], "executor_blocked")
         self.assertEqual(device.storage_calls, [])
+        self.assertIn(("set", "relay_auth"), device.credential_storage_calls)
         self.assertEqual(device.auth_requires, 1)
         assert_private_logs_redacted(self, device, "PRIVATE_INBOUND_FIXTURE", "PRIVATE_EVENT_FIXTURE")
 
-    def test_offline_main_startup_is_volatile_and_has_no_old_queue_scan(self):
+    def test_offline_main_startup_is_volatile_and_reuses_persistent_auth_only(self):
         device = Harness(mode="main", online=False)
         device.drive()
         self.assertEqual(device.queue_status()["queued"], 1)
         self.assertEqual(device.requests, [])
         self.assertEqual(device.storage_calls, [])
-        restarted = Harness(mode="main", online=False, ack_events=True)
+        self.assertIn(("set", "relay_auth"), device.credential_storage_calls)
+        saved = dict(device.auth_store)
+        restarted = Harness(mode="main", online=False, ack_events=True, auth_store=saved)
         restarted.drive()
         self.assertEqual(restarted.queue_status()["queued"], 1, "Only the new boot event exists; no old queue is loaded")
         self.assertTrue(all(record["state"] == "empty" for record in restarted.records()))
+        self.assertEqual(restarted.auth_data["token"], device.auth_data["token"])
+        self.assertEqual(restarted.credential_storage_calls, ["init", ("get", "relay_auth")])
         restarted.online = True
         restarted.emit("IP_READY")
         self.assertEqual(len(restarted.messages("event")), 1)
         self.assertEqual(restarted.queue_status()["queued"], 0)
 
-    def test_notify_requires_init_but_not_any_storage_readiness_argument(self):
+    def test_notify_requires_init_before_queueing_but_credential_storage_is_isolated(self):
         device = Harness()
         notify = device.lua.eval(b'require("util_notify")')
         self.assertFalse(notify.add(b"device.boot", device.table({}), None, EPOCH))
@@ -810,13 +1074,15 @@ class StartupAndSourceTests(OfflineTestCase):
         self.assertTrue(notify.add(b"device.boot", device.table({}), None, EPOCH))
         device.drive()
         self.assertEqual(device.storage_calls, [])
+        self.assertTrue(device.credential_storage_calls)
+        self.assertEqual(set(device.auth_store), {b"relay_auth"})
 
-    def test_only_explicit_public_root_modules_compile_no_manifest_or_secret_reads(self):
+    def test_only_explicit_public_modules_compile_no_manifest_or_secret_reads(self):
         device = Harness()
         compile_ = device.lua.eval(b'function(source,name) local fn,err=load(source,name,"t",_G); return fn~=nil,err end')
         gpio_calls = []
         for name in sorted(Harness.PUBLIC_MODULES):
-            path = ROOT / (name + ".lua")
+            path = Harness.public_source_path(name)
             source = path.read_bytes()
             self.assertEqual(compile_(source, str(path).encode()), (True, None), name)
             source = source.decode("utf-8")
@@ -829,24 +1095,34 @@ class StartupAndSourceTests(OfflineTestCase):
                     gpio_calls.append((name, line.strip()))
         self.assertEqual(gpio_calls, [("main", "gpio.setup(powerkey_pin, function()"),
                                       ("main", "if gpio.get(powerkey_pin) == 0 then")])
-        for name in ("main", "util_notify", "util_command", "util_transport", "util_mobile", "config"):
-            source = (ROOT / (name + ".lua")).read_text(encoding="utf-8")
-            self.assertNotRegex(source, r"\b(?:fskv|io)\s*[.:\[]|\butil_fskv\b")
+        for name in ("main", "util_notify", "util_auth", "util_command", "util_transport", "util_mobile", "config"):
+            source = Harness.public_source_path(name).read_text(encoding="utf-8")
+            source = "\n".join(line for line in source.splitlines() if not line.lstrip().startswith("--"))
+            if name == "util_auth":
+                self.assertRegex(source, r"storage\.(?:init|get|set|iter|next)")
+            else:
+                self.assertNotRegex(source, r"\b(?:fskv|io)\s*[.:\[]|\butil_fskv\b")
             self.assertNotRegex(source, r"\butil_http\.fetch\s*\(")
-        command_source = (ROOT / "util_command.lua").read_text(encoding="utf-8")
+        command_source = Harness.public_source_path("util_command").read_text(encoding="utf-8")
         self.assertNotRegex(command_source, r"\b(?:768|dirty|readback|quarantined_slots\s*=\s*[^0 ])\b")
-        main = (ROOT / "main.lua").read_text(encoding="utf-8")
-        self.assertIn('VERSION = "1.0.6"', main)
-        self.assertIn("util_notify.init()", main)
+        main = Harness.public_source_path("main").read_text(encoding="utf-8")
+        self.assertIn('VERSION = "1.1.5"', main)
+        self.assertIn("util_notify.init(client_version)", main)
         self.assertIn("-- pm.ioVol(pm.IOVOL_ALL_GPIO, 3300)", main)
-        self.assertNotIn("http_running_count", (ROOT / "util_http.lua").read_text(encoding="utf-8"))
-        notify = (ROOT / "util_notify.lua").read_text(encoding="utf-8")
-        self.assertRegex(notify, r'require\s*(?:\(\s*)?["\']device_auth["\']')
-        self.assertNotIn("registration_key", notify)
-        self.assertNotIn("newToken", notify)
+        self.assertNotIn("http_running_count", Harness.public_source_path("util_http").read_text(encoding="utf-8"))
+        notify = Harness.public_source_path("util_notify").read_text(encoding="utf-8")
+        self.assertNotRegex(notify, r'require\s*(?:\(\s*)?["\']device_auth["\']')
+        self.assertIn('require "util_auth"', notify)
+        auth_source = Harness.public_source_path("util_auth").read_text(encoding="utf-8")
+        self.assertIn('local STORAGE_KEY = "relay_auth"', auth_source)
+        self.assertIn('function util_auth.new(base)', auth_source)
+        self.assertNotIn('fskv.clear', auth_source)
+        self.assertNotIn('fskv.del', auth_source)
+        self.assertNotIn('fskv.clear', notify)
+        self.assertNotIn('registration_key', notify)
         call_sites = []
         for name in Harness.SOURCE_MODULES:
-            for line in (ROOT / (name + ".lua")).read_text(encoding="utf-8").splitlines():
+            for line in Harness.public_source_path(name).read_text(encoding="utf-8").splitlines():
                 if re.search(r"(?:pcall\(sms\.send|\bsms\.send\s*\()", line) and not line.lstrip().startswith("--"):
                     call_sites.append(name)
         self.assertEqual(call_sites, ["util_sms"])
@@ -856,30 +1132,24 @@ class StartupAndSourceTests(OfflineTestCase):
         self.assertEqual(device.cfg[b"FLYMODE_INTERVAL"], 0)
         self.assertEqual(device.cfg[b"REPORT_INTERVAL"], 6 * 60 * 60 * 1000)
         self.assertFalse(any(key.startswith(b"NET_LED") for key in device.cfg))
-        defaults = device.lua.execute((ROOT / "config.lua").read_bytes())
+        defaults = device.lua.execute((ROOT / "config.example.lua").read_bytes())
+        self.assertEqual(defaults[b"APN"], b"")
         self.assertEqual(defaults[b"SMS_SEND_TIMEOUT_MS"], 180000)
         self.assertEqual(defaults[b"SNTP_INTERVAL"], 6 * 60 * 60 * 1000)
         for name in ("LOCATION_INTERVAL", "TRAFFIC_INTERVAL", "QUERY_TRAFFIC_INTERVAL"):
             self.assertEqual(defaults[name.encode()], 0)
 
-    def test_scoped_root_and_device_copies_match_byte_for_byte_and_compile(self):
-        device = Harness()
-        compile_ = device.lua.eval(b'function(source,name) local fn,err=load(source,name,"t",_G); return fn~=nil,err end')
-        for name in sorted(Harness.PUBLIC_MODULES):
-            path = ROOT / "device" / (name + ".lua")
-            source = path.read_bytes()
-            self.assertEqual(source, (ROOT / (name + ".lua")).read_bytes(), name)
-            self.assertEqual(compile_(source, str(path).encode()), (True, None), name)
+    def test_removed_led_driver_and_probe_are_absent(self):
         self.assertFalse((ROOT / "util_netled.lua").exists())
-        self.assertFalse((ROOT / "device" / "util_netled.lua").exists())
+        self.assertFalse(Harness.public_source_path("util_netled").exists())
         self.assertFalse((ROOT / "diagnostics" / "gpio27").exists())
 
     def test_public_ca_fingerprints_still_match_trust_anchors(self):
-        source = (ROOT / "server_ca.lua").read_text(encoding="utf-8")
+        source = Harness.public_source_path("server_ca").read_text(encoding="utf-8")
         certificates = re.findall(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", CA, re.S)
         fingerprints = re.findall(r"SHA-256 ([A-F0-9]{64})", source)
-        self.assertEqual(len(certificates), 4)
-        self.assertEqual(len(fingerprints), 4)
+        self.assertEqual(len(certificates), 5)
+        self.assertEqual(len(fingerprints), 5)
         for certificate, expected in zip(certificates, fingerprints):
             der = ssl.PEM_cert_to_DER_cert(certificate.decode())
             self.assertEqual(hashlib.sha256(der).hexdigest().upper(), expected)

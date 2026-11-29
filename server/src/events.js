@@ -117,6 +117,7 @@ async function deviceRoutes(kv, event) {
 }
 
 export async function ensurePending(kv, event) {
+  if (kv.ensureEventPending) return kv.ensureEventPending(event.device_id, event.event_id);
   const key = keys.pending(event.device_id, event.event_id);
   if (await getJson(kv, key)) return false;
   await putJson(kv, key, { device_id: event.device_id, event_id: event.event_id }, event.expires_at);
@@ -174,7 +175,7 @@ export async function recordEvent(env, event, routesFor, { fingerprint, now = Da
   } else if (created) {
     await putJson(kv, key, item, item.expires_at);
   }
-  await indexEvent(kv, item, key, created);
+  if (!kv.listEvents) await indexEvent(kv, item, key, created);
   if (item.routes.length === 0) return { item, created, dispatch: false };
   if (existing && await getJson(kv, keys.pending(event.device_id, event.event_id))) {
     return { item, created: false, dispatch: false };

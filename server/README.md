@@ -1,45 +1,104 @@
-# Server: Cloudflare Worker, D1, and admin UI
+# 服务端：D1、保留策略与本地验证
 
-This directory contains the Worker, browser admin console, SQL migrations, and local tests for the SMS relay.
+本文说明当前服务端契约、本地运行和将服务部署到你自己 Cloudflare 账户的基本步骤。
 
-## Requirements
+## WSS 在线状态
 
-- Node.js 22 or newer.
-- A Cloudflare account and a D1 database for remote deployment.
+设备在线指示来自当前 WSS 会话，而非蜂窝注册快照或最近一次业务事件。新烧录的设备首次接入会经校验 TLS 的握手提交硬件身份和本机生成的随机 32 字节 token，服务端仅持久保存 token 摘要，等待管理页管理员逐台核对 8 位配对码并批准；在此之前不会建立业务 WSS 会话、上报事件或接收短信命令。清除/格式化设备 FSKV 分区会删除其已批准的本地 token，重新申请后仍须再次核对和批准。设备每 60–300 秒发送 WSS `p` 心跳；服务端通过 Durable Object 自动回 `q`，并以自动应答时间维护会话存活租约。Durable Object 每分钟检查活动会话，超过心跳周期、20 秒应答窗口和 30 秒宽限仍无心跳时，只把匹配的会话状态标记为离线并关闭旧 socket；不撤销凭据、不重置命令会话，也不改写历史状态和 `last_seen`。按默认 60 秒周期，通常约 2–3 分钟内识别断电；采用 300 秒周期时约 6–7 分钟。Durable Object 闹钟受平台调度影响，不构成硬实时 SLA。
 
-## Local development
+查看设备列表时，服务端也会校验当前会话的新鲜度；若检查暂时不可用，界面显示“连接状态待确认”，不会继续断言在线。打开的设备列表每分钟自动刷新，页面隐藏或离开设备页时暂停。业务事件的 `last_seen` 与 WSS 活性是不同指标，不能用来替代连接心跳。
 
-Create local-only configuration files from the examples. Fill the account/D1/rate-limit placeholders in `wrangler.toml`, and use only a local test password and random application secret in `.dev.vars`.
+## 新设备认领与管理员批准
+
+新客户端在本机生成唯一随机 token，并只把绑定到服务器地址与 IMEI/SN 的版本化凭据写入单独的 FSKV `relay_auth` 项；token 仅在校验 TLS 的握手头中传送，服务端只持久保存其摘要，不在管理响应中返回 token。FSKV 初始化可能因底层挂载失败而格式化其 KV 分区；应用不会主动清除 KV，但首次初始化的格式化行为不保证只影响单个凭据项。业务事件、命令日志和回执仍 RAM-only。
+
+首次接入、设备删除后的恢复及管理员重绑均建立固定 24 小时 claim，不直接创建设备权限。当前每设备最多 3 个有效候选、全局最多 1000 个有效候选，并限制保留的未批准候选数量。设备列表“待批准设备认领”区显示身份与配对码；管理员须核对设备本地日志中的 8 位代码后，才能批准或拒绝。拒绝/过期不会因设备重试而续期，管理员可在确认具体候选后显式开放新 generation。批准只写入服务端 registry 的 digest，设备用原 token 重连后才获得正常 WSS/事件/命令权限；token 永不经 API 返回。
+
+删除设备会保留 tombstone，并按既有语义取消 queued 命令、将 dispatched 命令标 unknown；不级联删除事件、短信及通知历史。后续恢复必须通过新的配对码审批，不能只凭 IMEI/SN 自动认领。
+
+## 当前保留设置
+
+事件页和短信页的「保留与清理」面板共用 D1 策略，但保存策略与手动清理是两个独立动作。
+
+| 项目 | 当前输入与含义 | 未保存策略时的默认值 |
+| --- | --- | --- |
+| 事件 | 必填整数 **1–90** 天，不支持永久 | 7 天 |
+| 短信历史 | 必填整数 **0–90**；字段注明 **「0=永久」**，1–90 为有限天数 | 30 天 |
+
+短信永久保留使用同一个数字输入框，不再有独立的「永久保留」复选框。空白、小数、负数或超过 90 的输入不能保存；空白不等于 0。手动清理所需的确认复选框仍然保留。
+
+- 尚未保存 D1 策略时，`SMS_RETENTION_DAYS` 缺省、空白或无效会回退为 **30**；只有显式有效的 `0` / `"0"` 才表示永久，1–90 表示有限天数。未保存策略的 API 版本为 `revision: 0`、`updated_at: null`。
+- 已保存的 D1 策略优先于环境变量。`wrangler.example.toml` 的默认值为 `EVENT_RETENTION_DAYS="7"` 和 `SMS_RETENTION_DAYS="30"`。
+- **保存只更新策略与切换版本，不启动手动清理，也不调用短信发送。**之后 Cron 才有界调整历史截止时间并按到期规则清理；缩短期限可能导致后续自动到期清理。
+- 短信历史保留与短信命令执行 TTL 是两回事。命令默认 **10 分钟**有效期及会话/幂等/串行发送保护不变；永久历史不授予永久执行权限。
+
+## 管理 API 与 D1 表示
+
+管理员登录后使用 `GET /api/v1/admin/retention` 与 `PUT /api/v1/admin/retention`。写操作受同源保护。响应直接是策略对象，没有额外的 `policy` 包装。
+
+永久策略的响应形态如下，版本与更新时间以实际返回为准：
+
+```json
+{"event_days":7,"sms_days":0,"revision":1,"updated_at":"2026-11-21T00:00:00.000Z"}
+```
+
+PUT 的 `event_days` 必须为 JSON 整数 1–90；`sms_days` 必须为 JSON 整数 0–90。为兼容旧客户端，PUT 仍接受旧的 `sms_days: null`，但 **GET 和 PUT 的响应都把永久规范化为 `sms_days: 0`**，有限期限则返回 1–90。数字字符串不属于当前 API 的整数输入。客户端可携带刚读取的 `revision` 防止覆盖并发修改；版本冲突返回 409。
+
+0 只是 UI/API/环境默认值的永久标记，D1 内部仍使用 SQL `NULL`：
+
+| D1 字段 | 永久短信策略/历史的值 |
+| --- | --- |
+| `history_retention_policy.sms_days` | `NULL` |
+| `history_retention_revisions.sms_days` | `NULL` |
+| `sms_messages.expires_at` | `NULL` |
+| `sms_commands.retention_expires_at` | `NULL` |
+
+`event_days` 仍为非空有限天数；`sms_commands.expires_at` 仍为非空的命令执行截止时间，不能因短信历史永久保留而设为 `NULL`。
+
+## 历史调整与清理边界
+
+新记录立即采用当前策略。已有记录由 Cron 有界分批协调，截止时间始终以原服务器接收/命令创建时间计算，不从保存设置时重新计时。每次策略切换均保留版本与切换时间；切换时已经过期的历史不会被后来延长或永久策略复活，已删除的历史也不会重建。
+
+**当前版本屏障保护待协调积压。**只有记录的 `retention_revision` 等于当前策略版本（未保存时为 0），且截止时间非空并已到期，才可进入 `expired` 清理。Cron、手动「已到期」预览及删除事务内的最终资格复核共用这个限制。因此，即使积压超过单轮协调批量，或策略在预览/候选查询之后变化，旧版本的有限截止时间也不能越过屏障误删原本应延长或转永久的记录。待记录按切换历史协调到当前版本后，才按其有效截止时间处理；这不承诺保存后同步改写完全部历史。
+
+| 清理模式 | 是否包括永久短信 | 其他约束 |
+| --- | --- | --- |
+| `expired`（已到期） | 否 | 须通过当前版本屏障且有限截止时间已到期 |
+| `before`（指定时间以前） | 可以 | 按服务器接收/创建时间及明确选择的设备范围处理 |
+| `all`（全部历史） | 可以 | 必须明确输入「清空全部」并确认 |
+
+`before` / `all` 是用户明确选择的删除范围，不依赖自动到期或当前版本屏障；永久不是禁止手动删除。所有模式仍跳过权威 `sms_commands.status` 为 `queued` / `dispatched` 的在途短信，以及正在投递/持有有效投递租约的事件。清理不会取消、重发短信或修改命令执行 TTL。
+
+手动清理须先预览，再确认；预览固定单调插入水位，后来的记录不混入旧范围。每批最多 200 条，每次页面确认最多串行 20 批；失败或结果不明时停止，不自动重试。事件和独立短信历史是两份数据，清理一种不保证另一种正文也删除；必要的无正文回执/幂等墓碑继续保留。
+
+## 迁移与本地回归
+
+`migrations/0004_permanent_sms.sql` 仅将上述四个短信保留字段改为可空；迁移运行器负责事务。它原样复制现有策略、历史及命令执行 TTL，保留行标识、全局序列水位、索引、触发器与外键。它不把原有 30 天策略改成永久，也不删除历史。不要为这次 UI/API 的 0 表示法重写已有迁移。
+
+推荐使用 Node.js 24 LTS，Node.js 22 需达到 22.16。从 `server/` 运行以下命令。
 
 ```sh
 npm ci
-cp .dev.vars.example .dev.vars
-cp wrangler.example.toml wrangler.toml
-npx wrangler d1 migrations apply air780-sms-relay-data --local
-npm run dev
+node --test test/migration-sql.test.js
+npm test
 ```
 
-Open `http://127.0.0.1:8787/`; the health endpoint is `/api/v1/health`. Never use a production credential or a real SIM for local testing.
+`migrations/0005_device_claims.sql` 新增认领表及索引。升级 Worker 前先在现有 D1 上应用待执行的迁移。
 
-Run the full server suite with `npm test`. The focused migration test is `node --test test/migration-sql.test.js`; tests use in-memory SQLite/Miniflare and synthetic credentials.
+`test/migration-sql.test.js` 使用独立内存 SQLite，覆盖全新建表、已有数据升级、外键、索引、序列触发器以及迁移失败后的回滚与重试。
 
-The isolated browser harness `node scripts/verify-ws-gui.mjs` starts a local-only Miniflare environment with simulated WSS devices and blocks external channel delivery.
+### 本地管理页
 
-## Deploy your own service
-
-Create a D1 database in your own Cloudflare account, update the local `wrangler.toml` placeholders, then configure secrets through Wrangler (never commit secret values):
+在 `server/` 运行以下命令，启动含模拟设备和短信的管理页。
 
 ```sh
-npx wrangler d1 migrations apply air780-sms-relay-data --remote
-npx wrangler secret put ADMIN_PASSWORD
-npx wrangler secret put APP_SECRET
-npm run deploy
+node scripts/verify-ws-gui.mjs
 ```
 
-Keep the same D1 database and `APP_SECRET` across updates; changing the app secret prevents decryption of existing channel configuration. Review pending D1 migrations before applying them. Do not run destructive cleanup as part of a normal deployment.
+Miniflare 使用本次运行独有的临时目录，应用全部 SQL 迁移，并绑定本地 `DB`、`DEVICE_SESSION` 和 `ASSETS`。用脚本输出的本地口令登录，退出时会清理测试状态。可加 `--smoke` 自动验证设备认领流程。 [模拟管理页](http://127.0.0.1:8794/)
 
-## Retention contract
+普通开发可按根目录说明配置 `.dev.vars`，运行本地 D1 迁移及 `npm run dev`。API 测试先 `POST /api/v1/admin/login`，用 JSON 提供本地测试密码，后续保留 `air780_session` Cookie。写请求应与管理页同源。 [本地运行步骤](../README.md#本地运行)
 
-The admin UI accepts SMS retention days `0–90`; `0` means permanent history. Events remain `1–90` days. The API returns `0` for permanent SMS retention and continues accepting legacy `null`; D1 stores permanent policy and expiry as SQL `NULL`. Saving a policy never runs manual cleanup. Expired cleanup waits for records to reach the current policy revision; explicit, previewed `before`/`all` cleanup can still remove permanent history. In-flight commands stay protected and their execution TTL is independent of history retention.
+## 生产部署
 
-The device status badge reflects WSS session liveness, separate from cellular registration and last business-event time. An alarm checks auto-answered WSS heartbeat freshness every minute; expired sessions are marked offline without changing credentials, command-session authority, event history, or SMS state. Alarm dispatch timing is platform-scheduled rather than a hard real-time SLA.
+按项目根目录的步骤创建自己的 Cloudflare 资源，在 Wrangler Secrets 中设置 `ADMIN_PASSWORD` 和至少 32 字符的随机 `APP_SECRET`。更新已运行的服务时，继续使用现有数据库、应用密钥和 Durable Object 迁移历史。 [生产部署步骤](../README.md#生产部署)

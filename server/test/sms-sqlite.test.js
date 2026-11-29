@@ -224,7 +224,7 @@ test("permanent incoming, queue/replay, reply, list/detail and late results reta
   const dispatched = await nextSmsCommand(env, "manual", hash, sessionId);
   assert.ok(dispatched);
   assert.equal(dispatched.expires_at, time.seconds() + 600);
-  assert.deepEqual(await nextSmsCommand(env, "manual", hash, sessionId), dispatched);
+  assert.equal(await nextSmsCommand(env, "manual", hash, sessionId), null);
   time.advance(600_000);
   assert.deepEqual(await expireSms(env), { expired: 2, invalidated: 0, deleted: 0, purged: 0 });
   assert.equal(await nextSmsCommand(env, "manual", hash, sessionId), null);
@@ -425,12 +425,13 @@ test("idempotent activation preserves this session's dispatched command, credent
   const sessionId = await activeSession(env, "manual", hash);
   await Promise.all([queueSms(env, request()), queueSms(env, request({ content: "仍在队列" }))]);
   const command = await nextSmsCommand(env, "manual", hash, sessionId);
+  assert.ok(command);
   const before = snapshot(db);
   time.advance(5000);
   const activations = await Promise.all(Array.from({ length: 16 }, () => activateSmsSession(env, "manual", hash, sessionId)));
   for (const activated of activations) assert.deepEqual(activated, { session_id: sessionId, credential_version: before.registry[0].credential_version, retired: 0 });
   assert.deepEqual(snapshot(db), before);
-  assert.deepEqual(await nextSmsCommand(env, "manual", hash, sessionId), command);
+  assert.equal(await nextSmsCommand(env, "manual", hash, sessionId), null);
   assert.deepEqual(snapshot(db), before);
   assert.ok(db.sessions.every((mode) => mode === "first-primary"));
 });
@@ -548,7 +549,8 @@ test("competing activations have one CAS winner and a loser cannot retire the wi
   assert.equal(results[1].reason.status, 409);
   assert.deepEqual(snapshot(db), afterWinnerDispatch);
   assert.equal(await nextSmsCommand(env, "manual", hash, candidates[1]), null);
-  assert.equal((await nextSmsCommand(env, "manual", hash, candidates[0])).id, pending.command.id);
+  assert.equal(await nextSmsCommand(env, "manual", hash, candidates[0]), null);
+  assert.deepEqual(snapshot(db), afterWinnerDispatch);
 });
 
 test("activation registry ownership, retirement and message sync all roll back on batch failure", async (t) => {
@@ -569,7 +571,7 @@ test("activation registry ownership, retirement and message sync all roll back o
   assert.equal((await activateSmsSession(env, "manual", hash, sessionId)).retired, 1);
 });
 
-test("command claim is single-inflight, retries only the same session and excludes wrong credentials", async (t) => {
+test("only one concurrent claim returns a command and repeat claims cannot replay it", async (t) => {
   clock(t);
   const { db, env } = d1Fixture(t);
   const hash = await manual(env);
@@ -579,10 +581,9 @@ test("command claim is single-inflight, retries only the same session and exclud
   assert.equal(await nextSmsCommand(env, "manual", await digest("wrong-local-token"), sessionId), null);
   assert.equal(await nextSmsCommand(env, "manual", hash), null);
   assert.equal(await nextSmsCommand(env, "manual", hash, session43()), null);
-  const commands = await Promise.all(Array.from({ length: 20 }, () => nextSmsCommand(env, "manual", hash, sessionId)));
-  const first = commands[0];
-  assert.ok(first);
-  for (const command of commands) assert.deepEqual(command, first);
+  const commands = (await Promise.all(Array.from({ length: 20 }, () => nextSmsCommand(env, "manual", hash, sessionId)))).filter(Boolean);
+  assert.equal(commands.length, 1);
+  const [first] = commands;
   assert.deepEqual(Object.keys(first).sort(), ["id", "op", "device_id", "to", "content", "expires_at", "digest", "session_id"].sort());
   assert.equal(first.session_id, sessionId);
   assert.equal(db.row("SELECT COUNT(*) AS n FROM sms_commands WHERE status = 'dispatched'").n, 1);
@@ -590,7 +591,7 @@ test("command claim is single-inflight, retries only the same session and exclud
   assert.equal(stored.dispatch_session, sessionId);
   const original = queued.find(({ command }) => command.id === first.id);
   assert.equal((await getSms(env, original.item.id)).send_status, "dispatched");
-  assert.deepEqual(await nextSmsCommand(env, "manual", hash, sessionId), first);
+  assert.equal(await nextSmsCommand(env, "manual", hash, sessionId), null);
   assert.deepEqual(db.row("SELECT * FROM sms_commands WHERE id = ?", first.id), stored);
   await assert.rejects(recordSmsResult(env, "other", { command_id: first.id, status: "submitted" }), status(404));
   await assert.rejects(recordSmsResult(env, "manual", { command_id: first.id, status: "sent" }), status(400));
@@ -665,7 +666,7 @@ test("a failed initial dispatch batch rolls back its session stamp and message s
   let claimed = false;
   db.failSql = (sql) => {
     if (sql.includes("UPDATE sms_commands SET status = 'dispatched', dispatched_at")) claimed = true;
-    return claimed && sql.includes("UPDATE sms_messages SET send_status = (SELECT status FROM sms_commands");
+    return claimed && sql.includes("UPDATE sms_messages SET send_status = 'dispatched'");
   };
   await assert.rejects(nextSmsCommand(env, "manual", hash, sessionId), /simulated D1/);
   db.failSql = undefined;

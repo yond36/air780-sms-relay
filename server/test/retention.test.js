@@ -329,7 +329,8 @@ test("SMS cleanup skips queued/dispatched authority despite misleading history s
   assert.equal(tombstone.request_id, first.input.request_id);
   await assert.rejects(queueSms(env, first.input), status(410));
   await assert.rejects(queueSms(env, { ...first.input, content: "不同内容" }), status(409));
-  assert.equal((await nextSmsCommand(env, "manual", hash, sessionId)).id, second.command.id);
+  assert.equal(await nextSmsCommand(env, "manual", hash, sessionId), null);
+  assert.equal(db.row("SELECT status FROM sms_commands WHERE id = ?", second.command.id).status, "dispatched");
 });
 
 test("reconciliation updates prior-live history and children, preserves dead history across delayed policy edits and never changes command TTL", async (t) => {

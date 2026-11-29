@@ -1,5 +1,5 @@
 import { adminRoute } from "./admin.js";
-import { dataStore } from "./db.js";
+import { dataStore, expireDeviceClaims } from "./db.js";
 import { dispatchEvent, sweepPending } from "./delivery.js";
 import { registerDevice } from "./enrollment.js";
 import { authenticateDevice, MAX_EVENT_BYTES, normalizeEvent, updateDeviceStatus } from "./events.js";
@@ -70,6 +70,7 @@ export default {
       if (dataStore(env).isD1) await reconcileRetention(env);
       await sweepPending(env);
       if (dataStore(env).isD1) {
+        await expireDeviceClaims(env);
         await expireSms(env);
         await dataStore(env).cleanup();
         await expireCleanupPreviews(env);

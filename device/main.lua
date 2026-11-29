@@ -1,5 +1,5 @@
 PROJECT = "air780e_forwarder"
-VERSION = "1.0.6"
+VERSION = "1.1.5"
 
 log.setLevel("INFO")
 local boot_reason = tostring(pm.lastReson() or "unknown")
@@ -8,6 +8,29 @@ log.info("main", "开机原因", boot_reason)
 
 sys = require "sys"
 sysplus = require "sysplus"
+config = require "config"
+
+local apn = config.APN
+if apn == "" then apn = nil end
+if apn ~= nil and (type(apn) ~= "string" or #apn > 100 or not apn:match("^[A-Za-z0-9_.%-]+$")) then
+    log.warn("main", "APN 配置无效，使用模组自动配置")
+    apn = nil
+end
+local client_version = apn and (VERSION .. "-" .. apn) or VERSION
+if apn ~= nil then
+    if type(mobile.apn) ~= "function" then
+        log.warn("main", "固件未提供 APN 设置接口")
+        apn = nil
+    else
+        -- Set the verified data profile before the SIM registers.
+        local ok, result = pcall(mobile.apn, 0, 1, apn, "", "", 1, 0)
+        if ok and result ~= false then
+            log.info("main", "APN 已申请", apn, "IPv4")
+        else
+            log.warn("main", "APN 申请失败", apn)
+        end
+    end
+end
 
 wdt.init(9000)
 sys.timerLoopStart(wdt.feed, 3000)
@@ -45,13 +68,12 @@ if powerkey_pin then
     end, gpio.PULLUP)
 end
 
-config = require "config"
 util_mobile = require "util_mobile"
 local util_sms = require "util_sms"
 util_sms.init()
 util_location = require "util_location"
 util_notify = require "util_notify"
-util_notify.init()
+util_notify.init(client_version)
 
 local function eventTime()
     local now = os.time()
@@ -143,8 +165,31 @@ local function syncClockIfNeeded()
     if not eventTime() then syncClock() end
 end
 
-sys.subscribe("IP_READY", syncClockIfNeeded)
-syncClockIfNeeded()
+local last_reported_apn
+local function onIpReady(_, adapter)
+    if apn and (adapter == nil or adapter == socket.LWIP_GP) and socket.adapter(socket.LWIP_GP) then
+        local ok, actual = pcall(mobile.apn)
+        if not ok or type(actual) ~= "string" or #actual > 100 or not actual:match("^[A-Za-z0-9_.%-]+$") then
+            actual = ""
+        end
+        if actual ~= last_reported_apn then
+            last_reported_apn = actual
+            local registered = actual:lower()
+            local expected = apn:lower()
+            if registered == expected or registered:match("^(.-)%.mnc%d%d%d%.mcc%d%d%d%.gprs$") == expected then
+                log.info("main", "APN 已登记", actual)
+            elseif actual ~= "" then
+                log.warn("main", "登记 APN 与配置不一致", "配置", apn, "实际", actual)
+            else
+                log.warn("main", "未读到登记 APN", apn)
+            end
+        end
+    end
+    syncClockIfNeeded()
+end
+
+sys.subscribe("IP_READY", onIpReady)
+onIpReady()
 if intervalEnabled(config.SNTP_INTERVAL) then
     sys.timerLoopStart(syncClock, config.SNTP_INTERVAL)
 end

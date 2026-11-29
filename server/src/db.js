@@ -5,6 +5,18 @@ const stores = new WeakMap();
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 const changes = (result) => Number(result?.meta?.changes || 0);
 
+// A sent marker takes precedence over a delivery result, as in deliveryStates.
+// These queries share the same event and clock aliases so admission and removal agree.
+const undeliveredRoutes = `
+  SELECT 1 FROM json_each(event.value, '$.routes') AS route
+  LEFT JOIN relay_records AS sent ON sent.key = 'sent:' || substr(event.key, length('events:') + 1) || ':' || json_extract(route.value, '$.channel_id')
+    AND (sent.expires_at IS NULL OR sent.expires_at > clock.cutoff)
+  LEFT JOIN relay_records AS delivery ON delivery.key = 'deliveries:' || substr(event.key, length('events:') + 1) || ':' || json_extract(route.value, '$.channel_id')
+    AND (delivery.expires_at IS NULL OR delivery.expires_at > clock.cutoff)
+  WHERE COALESCE(CASE WHEN sent.key IS NOT NULL THEN json_extract(sent.value, '$.state')
+    ELSE json_extract(delivery.value, '$.state') END, 'pending') NOT IN ('sent', 'failed')
+`;
+
 export function dataStore(env) {
   if (env?.DATA) return env.DATA;
   const db = env?.DB;
@@ -135,6 +147,215 @@ function invalidateCommands(session, id, now, guard) {
         (SELECT id FROM sms_commands WHERE device_id = ? AND status IN ('cancelled', 'unknown')) ${condition}
     `).bind(id, ...params),
   ];
+}
+
+export const DEVICE_CLAIM_TTL_SECONDS = 24 * 60 * 60;
+const CLAIM_PENDING_LIMIT = 1000;
+const CLAIM_DEVICE_PENDING_LIMIT = 3;
+// Terminal denials are not erased by TTL: erasing them would silently reopen
+// the same credentials. Bound unauthenticated storage growth as well as live work.
+const CLAIM_RETAINED_LIMIT = 5000;
+const CLAIM_DEVICE_RETAINED_LIMIT = 12;
+
+export function pairingCode(value) {
+  if (typeof value !== "string" || !/^\d{8}$/.test(value)) throw new HttpError(400, "配对码须为 8 位数字");
+  return value;
+}
+
+function claimView(row, now = nowSeconds()) {
+  if (!row) return null;
+  return {
+    id: row.id, device_id: row.device_id,
+    identity_type: row.identity_type, identity_value: row.identity_value,
+    pairing_code: row.pairing_code, purpose: row.purpose,
+    state: row.state === "pending" && row.expires_at <= now ? "expired" : row.state,
+    created_at: row.created_at, expires_at: row.expires_at, generation: row.generation,
+    expected_credential_version: row.expected_credential_version, expected_deleted: row.expected_deleted,
+    ...(row.decided_at ? { decided_at: row.decided_at } : {}),
+    ...(row.approved_credential_version !== null ? { approved_credential_version: row.approved_credential_version } : {}),
+  };
+}
+
+// Aliases c and d always refer to a claim/candidate and its authoritative row.
+// Disabled devices are never claimable; an explicit rebind still rejects its
+// revoked credential. A deleted device can only return through admin approval.
+const claimableRegistrySql = `(d.id IS NULL OR d.deleted = 1 OR
+  (d.deleted = 0 AND d.enabled = 1 AND d.token_hash IS NULL AND d.revoked_hash IS NOT c.token_hash
+    AND json_extract(d.device_json, '$.enrollment') = 'automatic'))`;
+const claimRegistryCasSql = `((c.expected_deleted IS NULL
+    AND NOT EXISTS (SELECT 1 FROM device_registry WHERE id = c.device_id))
+  OR EXISTS (SELECT 1 FROM device_registry d WHERE d.id = c.device_id
+    AND d.credential_version = c.expected_credential_version AND d.deleted = c.expected_deleted
+    AND ${claimableRegistrySql}))`;
+
+function claimCapacitySql() {
+  return `(SELECT COUNT(*) FROM device_claims p WHERE p.state = 'pending' AND p.expires_at > c.now_seconds AND p.id <> c.id) < ${CLAIM_PENDING_LIMIT}
+    AND (SELECT COUNT(*) FROM device_claims p WHERE p.device_id = c.device_id AND p.state = 'pending'
+      AND p.expires_at > c.now_seconds AND p.id <> c.id) < ${CLAIM_DEVICE_PENDING_LIMIT}
+    AND (SELECT COUNT(*) FROM device_claims p WHERE p.state <> 'approved' AND p.id <> c.id) < ${CLAIM_RETAINED_LIMIT}
+    AND (SELECT COUNT(*) FROM device_claims p WHERE p.device_id = c.device_id AND p.state <> 'approved' AND p.id <> c.id) < ${CLAIM_DEVICE_RETAINED_LIMIT}`;
+}
+
+export async function expireDeviceClaims(env, limit = 200) {
+  limit = pageLimit(limit, 200, 200);
+  const now = nowSeconds();
+  const result = await d1Session(env).prepare(`
+    UPDATE device_claims SET state = 'expired', decided_at = ?, updated_at = ?
+    WHERE id IN (SELECT id FROM device_claims WHERE state = 'pending' AND expires_at <= ? ORDER BY expires_at, id LIMIT ?)
+    RETURNING id
+  `).bind(new Date(now * 1000).toISOString(), new Date(now * 1000).toISOString(), now, limit).all();
+  return { expired: result.results.length };
+}
+
+export async function requestDeviceClaim(env, id, identity, hash, code) {
+  if (!isAutomaticDeviceId(id)) throw new HttpError(400, "仅自动设备可以申请登记");
+  if (!isRecord(identity) || !["imei", "sn"].includes(identity.identity_type)
+    || typeof identity.identity_value !== "string" || identity.identity_value.length < 3 || identity.identity_value.length > 64) {
+    throw new HttpError(400, "硬件标识无效");
+  }
+  if (typeof hash !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(hash)) throw new HttpError(400, "设备凭据摘要无效");
+  pairingCode(code);
+  const now = nowSeconds();
+  const iso = new Date(now * 1000).toISOString();
+  const session = d1Session(env);
+  const results = await session.batch([
+    session.prepare(`UPDATE device_claims SET state = 'expired', decided_at = ?, updated_at = ?
+      WHERE device_id = ? AND state = 'pending' AND expires_at <= ?`).bind(iso, iso, id, now),
+    session.prepare(`
+      INSERT INTO device_claims (id, device_id, identity_type, identity_value, token_hash, pairing_code,
+        purpose, state, generation, expected_credential_version, expected_deleted, created_at, updated_at, expires_at)
+      SELECT c.id, c.device_id, c.identity_type, c.identity_value, c.token_hash, c.pairing_code,
+        CASE WHEN d.id IS NULL THEN 'initial' WHEN d.deleted = 1 THEN 'restore' ELSE 'rebind' END,
+        'pending', 1, COALESCE(d.credential_version, 0), d.deleted, c.created_at, c.created_at, c.expires_at
+      FROM (SELECT ? AS id, ? AS device_id, ? AS identity_type, ? AS identity_value, ? AS token_hash,
+        ? AS pairing_code, ? AS created_at, ? AS expires_at, ? AS now_seconds) c
+      LEFT JOIN device_registry d ON d.id = c.device_id
+      WHERE ${claimableRegistrySql} AND ${claimCapacitySql()}
+      ON CONFLICT(device_id, token_hash, expected_credential_version, COALESCE(expected_deleted, -1)) DO NOTHING RETURNING id
+    `).bind(crypto.randomUUID(), id, identity.identity_type, identity.identity_value, hash, code, iso, now + DEVICE_CLAIM_TTL_SECONDS, now),
+    session.prepare(`SELECT * FROM device_claims WHERE device_id = ? AND token_hash = ?
+      AND expected_credential_version = COALESCE((SELECT credential_version FROM device_registry WHERE id = ?), 0)
+      AND expected_deleted IS (SELECT deleted FROM device_registry WHERE id = ?)`).bind(id, hash, id, id),
+    session.prepare("SELECT * FROM device_registry WHERE id = ?").bind(id),
+  ]);
+  const record = deviceRecord(results[3].results[0]);
+  // Recheck authority from this transaction, not the caller's pre-limiter read.
+  if (record && !record.deleted) {
+    if (!record.device.enabled) throw new HttpError(403, "设备已停用");
+    if (record.hash === hash) return { record, created: false };
+    if (record.hash || record.revokedHash === hash || record.device.enrollment !== "automatic") {
+      throw new HttpError(409, "该硬件标识已绑定其他凭据，或该凭据已撤销");
+    }
+  }
+  const claim = results[2].results[0];
+  if (!claim) throw new HttpError(429, "待审批设备申请已达上限，请联系管理员处理后重试");
+  if (claim.pairing_code !== code) throw new HttpError(409, "该凭据的配对码与已有申请不匹配");
+  return { item: claimView(claim, now), created: results[1].results.length === 1 };
+}
+
+export async function listDeviceClaims(env, search = new URLSearchParams()) {
+  const limit = pageLimit(search.get("limit"));
+  const state = search.get("state") || "unapproved";
+  if (!["unapproved", "pending", "rejected", "expired", "approved"].includes(state)) throw new HttpError(400, "申请状态无效");
+  const now = nowSeconds();
+  const effectiveState = "CASE WHEN state = 'pending' AND expires_at <= ? THEN 'expired' ELSE state END";
+  const where = [state === "unapproved" ? "state <> 'approved'" : `(${effectiveState}) = ?`];
+  const params = state === "unapproved" ? [] : [now, state];
+  const cursor = search.get("cursor");
+  if (cursor) {
+    const value = decodeCursor(cursor, "device-claims");
+    if (value.state !== state || typeof value.time !== "string" || typeof value.id !== "string") throw new HttpError(400, "分页标识与查询不匹配");
+    where.push("(created_at < ? OR (created_at = ? AND id < ?))");
+    params.push(value.time, value.time, value.id);
+  }
+  const result = await d1Session(env).prepare(`SELECT * FROM device_claims WHERE ${where.join(" AND ")}
+    ORDER BY created_at DESC, id DESC LIMIT ?`).bind(...params, limit + 1).all();
+  const rows = result.results.slice(0, limit);
+  return {
+    items: rows.map((row) => claimView(row, now)),
+    cursor: result.results.length <= limit ? null : encodeCursor({ kind: "device-claims", state, time: rows.at(-1).created_at, id: rows.at(-1).id }),
+  };
+}
+
+export async function decideDeviceClaim(env, id, action, input) {
+  identifier(id, "申请标识");
+  if (!isRecord(input) || !Number.isSafeInteger(input.generation) || input.generation < 1 || input.generation >= Number.MAX_SAFE_INTEGER) {
+    throw new HttpError(400, "请提供有效的申请版本");
+  }
+  const code = pairingCode(input.pairing_code);
+  if (!["approve", "reject", "reopen"].includes(action)) throw new HttpError(404, "申请操作不存在");
+  const now = nowSeconds();
+  const iso = new Date(now * 1000).toISOString();
+  const session = d1Session(env);
+  const statements = [session.prepare(`UPDATE device_claims SET state = 'expired', decided_at = ?, updated_at = ?
+    WHERE id = ? AND state = 'pending' AND expires_at <= ?`).bind(iso, iso, id, now)];
+  if (action === "approve") {
+    const nonce = crypto.randomUUID();
+    statements.push(session.prepare(`
+      UPDATE device_claims AS c SET state = 'approved', decided_at = ?, updated_at = ?, approval_nonce = ?,
+        approved_credential_version = expected_credential_version + 1
+      WHERE id = ? AND generation = ? AND pairing_code = ? AND state = 'pending' AND expires_at > ?
+        AND ${claimRegistryCasSql} RETURNING id
+    `).bind(iso, iso, nonce, id, input.generation, code, now));
+    statements.push(session.prepare(`
+      INSERT INTO device_registry (id, device_json, token_hash, revoked_hash, enabled, deleted, credential_version, command_session)
+      SELECT c.device_id, CASE WHEN d.deleted = 0 THEN json_set(d.device_json, '$.enabled', json('true'), '$.updated_at', ?)
+        ELSE json_object('id', c.device_id, 'name', '设备 ' || substr(c.identity_value, -4), 'enabled', json('true'),
+          'enrollment', 'automatic', 'identity_type', c.identity_type, 'identity_value', c.identity_value, 'created_at', ?, 'updated_at', ?) END,
+        c.token_hash, CASE WHEN d.revoked_hash IS NOT c.token_hash THEN d.revoked_hash ELSE NULL END,
+        1, 0, c.approved_credential_version, NULL
+      FROM device_claims c LEFT JOIN device_registry d ON d.id = c.device_id
+      WHERE c.id = ? AND c.state = 'approved' AND c.approval_nonce = ? AND ${claimRegistryCasSql}
+      ON CONFLICT(id) DO UPDATE SET device_json = excluded.device_json, token_hash = excluded.token_hash,
+        revoked_hash = excluded.revoked_hash, enabled = 1, deleted = 0,
+        credential_version = excluded.credential_version, command_session = NULL
+      WHERE EXISTS (SELECT 1 FROM device_claims c WHERE c.id = ? AND c.approval_nonce = ?
+        AND device_registry.credential_version = c.expected_credential_version AND device_registry.deleted = c.expected_deleted)
+      RETURNING id
+    `).bind(iso, iso, iso, id, nonce, id, nonce));
+    const guard = {
+      sql: `EXISTS (SELECT 1 FROM device_claims c JOIN device_registry d ON d.id = c.device_id
+        WHERE c.id = ? AND c.approval_nonce = ? AND c.state = 'approved' AND d.enabled = 1 AND d.deleted = 0
+          AND d.token_hash = c.token_hash AND d.credential_version = c.approved_credential_version AND d.command_session IS NULL)`,
+      params: [id, nonce],
+    };
+    // The nonce makes every side effect specific to this transition, not merely
+    // to an already-approved claim. Duplicate approvals cannot reset a session.
+    const claim = await session.prepare("SELECT device_id FROM device_claims WHERE id = ?").bind(id).first();
+    if (!claim) throw new HttpError(404, "申请不存在");
+    statements.push(...projection(session, claim.device_id, guard), ...invalidateCommands(session, claim.device_id, iso, guard));
+    // An unexpected no-op/trigger must roll back the entire batch, not leave an
+    // approved claim without its registry. The table CHECK rejects this sentinel.
+    statements.push(session.prepare(`UPDATE device_claims SET approved_credential_version = -1
+      WHERE id = ? AND approval_nonce = ? AND NOT (${guard.sql})`).bind(id, nonce, ...guard.params));
+  } else if (action === "reject") {
+    statements.push(session.prepare(`UPDATE device_claims SET state = 'rejected', decided_at = ?, updated_at = ?
+      WHERE id = ? AND generation = ? AND pairing_code = ? AND state = 'pending' AND expires_at > ? RETURNING id`)
+      .bind(iso, iso, id, input.generation, code, now));
+  } else {
+    // Only an explicit reopen grants a new fixed window. Its token, code and
+    // registry snapshot stay immutable; a changed registry needs a new claim.
+    const capacity = claimCapacitySql().replaceAll("c.now_seconds", "?");
+    statements.push(session.prepare(`
+      UPDATE device_claims AS c SET state = 'pending', generation = generation + 1, decided_at = NULL, updated_at = ?, expires_at = ?
+      WHERE id = ? AND generation = ? AND pairing_code = ? AND state IN ('rejected', 'expired')
+        AND ${claimRegistryCasSql} AND ${capacity} RETURNING id
+    `).bind(iso, now + DEVICE_CLAIM_TTL_SECONDS, id, input.generation, code, now, now));
+  }
+  statements.push(session.prepare("SELECT * FROM device_claims WHERE id = ?").bind(id));
+  const results = await session.batch(statements);
+  const row = results.at(-1).results[0];
+  if (!row) throw new HttpError(404, "申请不存在");
+  const changed = results[1].results.length === 1;
+  if (row.pairing_code !== code || row.generation !== input.generation + (action === "reopen" && changed ? 1 : 0)) {
+    throw new HttpError(409, "申请版本或配对码不匹配，请刷新后核对设备");
+  }
+  const item = claimView(row, now);
+  if (action === "approve" && item.state === "approved" || action === "reject" && item.state === "rejected" || action === "reopen" && changed) {
+    return { item, changed };
+  }
+  if (item.state === "expired" && action !== "reopen") throw new HttpError(410, "申请已过期，请由管理员明确重新开放");
+  throw new HttpError(409, "申请状态、设备凭据版本或容量已变更，请刷新后重试");
 }
 
 export class D1Store {
@@ -345,6 +566,57 @@ export class D1Store {
     return { item: winner, created: results[1].results.length === 1 };
   }
 
+  async eventIdsToRecord(deviceId, eventIds) {
+    const session = this.session();
+    const needed = new Set();
+    const now = nowSeconds();
+    for (let start = 0; start < eventIds.length; start += 100) {
+      const probe = await Promise.all(eventIds.slice(start, start + 100).map(async (eventId) =>
+        [eventId, await eventReceipt(deviceId, eventId)]));
+      const results = await session.prepare(`
+        WITH clock(cutoff) AS (VALUES (?)), candidates(event_id, receipt) AS (
+          SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)
+        )
+        SELECT candidate.event_id FROM candidates AS candidate CROSS JOIN clock
+        LEFT JOIN history_receipts AS receipt ON receipt.scope = 'events' AND receipt.receipt = candidate.receipt
+        LEFT JOIN relay_records AS event ON event.key = ? || candidate.event_id
+        LEFT JOIN relay_records AS pending ON pending.key = ? || candidate.event_id
+          AND (pending.expires_at IS NULL OR pending.expires_at > clock.cutoff)
+        WHERE receipt.receipt IS NULL OR (receipt.cleared = 0 AND event.key IS NOT NULL
+          AND (event.expires_at IS NULL OR event.expires_at > clock.cutoff)
+          AND pending.key IS NULL AND EXISTS (${undeliveredRoutes}))
+      `).bind(now, JSON.stringify(probe), keys.event(deviceId, ""), keys.pending(deviceId, "")).all();
+      for (const row of results.results) needed.add(row.event_id);
+    }
+    return needed;
+  }
+
+  async ensureEventPending(deviceId, eventId) {
+    const row = await this.session().prepare(`
+      WITH clock(cutoff) AS (VALUES (?))
+      INSERT INTO relay_records (key, value, expires_at)
+      SELECT ?, ?, event.expires_at FROM relay_records AS event CROSS JOIN clock
+      WHERE event.key = ? AND (event.expires_at IS NULL OR event.expires_at > clock.cutoff)
+        AND EXISTS (${undeliveredRoutes})
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at
+      WHERE relay_records.expires_at <= (SELECT cutoff FROM clock)
+      RETURNING key
+    `).bind(nowSeconds(), keys.pending(deviceId, eventId), JSON.stringify({ device_id: deviceId, event_id: eventId }),
+      keys.event(deviceId, eventId)).first();
+    return Boolean(row);
+  }
+
+  async clearEventPendingIfComplete(deviceId, eventId) {
+    await this.session().prepare(`
+      WITH clock(cutoff) AS (VALUES (?))
+      DELETE FROM relay_records WHERE key = ? AND NOT EXISTS (
+        SELECT 1 FROM relay_records AS event CROSS JOIN clock
+        WHERE event.key = ? AND (event.expires_at IS NULL OR event.expires_at > clock.cutoff)
+          AND EXISTS (${undeliveredRoutes})
+      )
+    `).bind(nowSeconds(), keys.pending(deviceId, eventId), keys.event(deviceId, eventId)).run();
+  }
+
   async listEvents({ device, type, limit = 30, cursor } = {}) {
     if (device) deviceIdentifier(device);
     if (type && (typeof type !== "string" || type.length > 80)) throw new HttpError(400, "事件类型无效");
@@ -396,6 +668,8 @@ export class D1Store {
     return deviceRecord(await this.session().prepare("SELECT * FROM device_registry WHERE id = ?").bind(id).first());
   }
 
+  // Trusted bootstrap/import primitive, also used by local fixtures. Public
+  // HTTP/WSS enrollment must use requestDeviceClaim and an admin decision.
   async registerDevice(id, identity, hash) {
     deviceIdentifier(id);
     if (!isRecord(identity) || !["imei", "sn"].includes(identity.identity_type) || typeof identity.identity_value !== "string" || !identity.identity_value || identity.identity_value.length > 64) {

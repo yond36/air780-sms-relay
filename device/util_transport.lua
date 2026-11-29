@@ -4,6 +4,7 @@ local util_command = require "util_command"
 
 util_transport.WAKE, util_transport.CLIENT_READY = "DEVICE_TRANSPORT_WAKE", "DEVICE_CLIENT_READY"
 util_transport.READY = "DEVICE_WS_READY"
+util_transport.ENROLLMENT_PENDING = "enrollment_pending"
 local EVENT_ACK, ACK_MS = "DEVICE_WS_EVENT_ACK", 20000
 local BACKOFF_MIN, BACKOFF_MAX = 5000, 300000
 local Transport = {}
@@ -50,11 +51,9 @@ function Transport:sendEvent(body, event_id)
     local item = { id = event_id, wire = wire }
     self.event = item
     sys.publish(util_transport.WAKE)
-    local deadline = util_ws.now() + ACK_MS
-    while self.ready and self.client.is_current() and not item.failed and not item.acked do
-        local remaining = deadline - util_ws.now()
-        if remaining <= 0 then break end
-        sys.waitUntil(EVENT_ACK, math.ceil(remaining))
+    -- 会话在 TX 完成后计回执超时；收到回执、拒绝或断线时唤醒此任务。
+    while not item.failed and not item.acked do
+        sys.waitUntil(EVENT_ACK)
     end
     if self.event == item then self.event = nil end
     return item.acked == true, item.rejected
@@ -86,7 +85,11 @@ function Transport:message(frame)
         return true
     end
     local body = frame.data
-    if body == "q" then self.ping_deadline = nil; return true end
+    if body == "q" then
+        if self.ping_deadline then self.heartbeat_confirmed = true end
+        self.ping_deadline = nil
+        return true
+    end
     if body == "p" then return self.ws:send("q"), "heartbeat_tx" end
     local message = decode(body)
     if not message then return false, "bad_message" end
@@ -99,7 +102,8 @@ function Transport:message(frame)
             or message.server_time < 1714500000 or message.server_time >= 4102444800.0 then
             return false, "bad_hello"
         end
-        -- 服务器已持久切断旧会话下发权，才允许 RAM 槽接受本会话的新命令。
+        -- 只有管理员已批准、服务器已持久切断旧会话下发权的 reconciled hello 才能就绪。
+        -- HTTP 202 待批准握手不会进入此路径，更不能释放/发送 RAM 业务队列。
         self.session_id = message.session_id
         self.commands:authorize(message.session_id)
         local capabilities = self.commands.available and { "event.report", "sms.send" } or { "event.report" }
@@ -108,9 +112,11 @@ function Transport:message(frame)
         self.heartbeat_ms = math.floor(math.max(60, math.min(heartbeat, 300))) * 1000
         self.server_epoch, self.server_tick = message.server_time, util_ws.now()
         local wire = encode({ type = "ready", session_id = message.session_id,
-            capabilities = capabilities, journal = journal, heartbeat_seconds = self.heartbeat_ms // 1000 })
+            capabilities = capabilities, journal = journal, heartbeat_seconds = self.heartbeat_ms // 1000,
+            client_version = self.client_version })
         if not wire or not self.ws:send(wire) then return false, "ready_tx" end
         self.ready, self.was_ready = true, true
+        self.enrollment_pending, self.last_error = false, nil
         self.next_ping = util_ws.now() + self.heartbeat_ms
         log.info("util_transport", "WSS 已就绪", "sms_ready", self.commands.available,
             "usable_slots", journal.usable_slots, "quarantined_slots", journal.quarantined_slots)
@@ -200,8 +206,23 @@ function Transport:session()
     return false, "scope_or_network_changed"
 end
 
+local function connectOnce(self, endpoint)
+    self.was_ready, self.heartbeat_confirmed = false, false
+    if not util_command.clock() then return "clock_unavailable" end
+    log.info("util_transport", "WSS 尝试连接", endpoint == self.client.base and "主入口" or "备用入口")
+    local ok, ws, error_tag = pcall(util_ws.open, self.client, util_transport.WAKE, endpoint)
+    if not ok then return "ws_exception" end
+    if not ws then return error_tag end
+    self.ws = ws
+    local session_ok, _, err = pcall(self.session, self)
+    return session_ok and err or "ws_exception"
+end
+
 local function connectionLoop(self)
-    local delay = 0
+    local primary, fallback = self.client.base, self.client.fallback
+    if fallback == primary then fallback = nil end
+    local delay, tried_other = 0, false
+    local preferred, endpoint = primary, primary
     while true do
         if not self.client.is_current() then
             self:disconnect()
@@ -216,6 +237,7 @@ local function connectionLoop(self)
                 prepared, preparation_error = ok and result == true, ok and err or "prepare_exception"
             end
             if not prepared then
+                endpoint, tried_other = preferred, false
                 delay = delay == 0 and BACKOFF_MIN or math.min(delay * 2, BACKOFF_MAX)
                 log.warn("util_transport", "稍后准备 WSS 登记", preparation_error, delay)
                 sys.wait(delay)
@@ -224,22 +246,34 @@ local function connectionLoop(self)
                     pcall(socket.sntp)
                     if not util_command.clock() then sys.waitUntil("NTP_UPDATE", 15000) end
                 end
-                local ok, ws, error_tag = true, nil, "clock_unavailable"
-                if util_command.clock() then ok, ws, error_tag = pcall(util_ws.open, self.client, util_transport.WAKE) end
-                self.was_ready = false
-                if ok and ws then
-                    self.ws = ws
-                    local session_ok, _, err = pcall(self.session, self)
-                    error_tag = session_ok and err or "ws_exception"
-                elseif not ok then
-                    error_tag = "ws_exception"
-                end
+                local error_tag = connectOnce(self, endpoint)
                 self:disconnect()
-                if self.was_ready then delay = 0 end
-                delay = delay == 0 and BACKOFF_MIN or math.min(delay * 2, BACKOFF_MAX)
-                local wait_ms = jitter(delay)
-                log.warn("util_transport", "WSS 稍后重连", error_tag, wait_ms)
-                sys.wait(wait_ms)
+                -- 202 继续在同一入口等待批准，只在 reconciled hello 后放行业务。
+                self.enrollment_pending = error_tag == "upgrade_202"
+                self.last_error = self.enrollment_pending and util_transport.ENROLLMENT_PENDING or error_tag
+                if self.was_ready or self.enrollment_pending then preferred = endpoint end
+                -- 完成过心跳就开始新一轮；两条路都短暂就绪后掉线仍会退避。
+                if self.heartbeat_confirmed then
+                    delay, tried_other = 0, false
+                elseif not fallback and self.was_ready then
+                    delay = 0
+                end
+                if fallback and not tried_other and not self.enrollment_pending and error_tag ~= "clock_unavailable"
+                    and self.client.is_current() and socket.adapter(socket.LWIP_GP) then
+                    endpoint, tried_other = endpoint == primary and fallback or primary, true
+                    log.warn("util_transport", "WSS 切换入口", error_tag)
+                else
+                    endpoint, tried_other = preferred, false
+                    delay = delay == 0 and BACKOFF_MIN or math.min(delay * 2, BACKOFF_MAX)
+                    local wait_ms = jitter(delay)
+                    if self.enrollment_pending then
+                        log.warn("util_transport", "设备登记待管理员批准（HTTP 202），保留 RAM 事件，稍后重试",
+                            self.last_error, wait_ms)
+                    else
+                        log.warn("util_transport", "WSS 稍后重连", self.last_error, wait_ms)
+                    end
+                    sys.wait(wait_ms)
+                end
             end
         end
     end
@@ -258,8 +292,9 @@ local function resultLoop(self)
     end
 end
 
-function util_transport.start(client)
-    local transport = setmetatable({ client = client, transients = {}, ready = false }, Transport)
+function util_transport.start(client, client_version)
+    local transport = setmetatable({ client = client, client_version = client_version, transients = {},
+        ready = false, enrollment_pending = false }, Transport)
     client.server_now = function()
         if client.is_current() and transport.server_epoch then
             return transport.server_epoch + math.floor((util_ws.now() - transport.server_tick) / 1000)

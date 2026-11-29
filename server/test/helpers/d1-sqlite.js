@@ -4,7 +4,7 @@ import { splitMigrationSql } from "./migration-sql.js";
 
 // Only these repository migrations can be loaded; no caller-supplied file paths
 // or directory entries are executed by the local SQL fixture.
-const migrationNames = ["0001_d1.sql", "0002_ws_command_sessions.sql", "0003_history_retention.sql", "0004_permanent_sms.sql"];
+const migrationNames = ["0001_d1.sql", "0002_ws_command_sessions.sql", "0003_history_retention.sql", "0004_permanent_sms.sql", "0005_device_claims.sql"];
 const migrationDirectory = new URL("../../migrations/", import.meta.url);
 
 class Statement {

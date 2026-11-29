@@ -1,8 +1,8 @@
-"""Run real Lua 5.3 RAM-only WSS/command/SMS code against offline hardware mocks.
+"""Run real Lua 5.3 WSS/command/SMS code against offline hardware and FSKV mocks.
 
-No production service, SIM, modem, device credential file, deployment, or storage is read.
-Every application fskv/io call throws and is counted, even if Lua swallows the exception.
-TLS tests verify API arguments/fail-closed behavior, not a firmware certificate verifier.
+No production service, SIM, modem, device credential file, deployment, or local storage is read.
+Only a synthetic relay_auth capsule can be persisted by this harness; all business queues
+remain RAM-only. TLS tests verify API arguments/fail-closed behavior, not firmware verification.
 Run: python -I tests/verify_transport.py --deps server/.wrangler/device-test-deps
 """
 import argparse
@@ -13,9 +13,11 @@ import json
 from pathlib import Path
 import re
 import sys
+from types import MappingProxyType
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+DEVICE_DIR = ROOT / "device"
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--deps", type=Path, default=ROOT / "server/.wrangler/device-test-deps")
@@ -27,8 +29,9 @@ except ImportError:
     raise SystemExit("Existing isolated Lua 5.3 test runtime not found; provide --deps")
 
 # Public trust anchors only. In particular, never glob/read the private device_auth.lua.
-CA = re.search(rb"return \[\[(.*?)\]\]", (ROOT / "server_ca.lua").read_bytes(), re.S).group(1)
+CA = re.search(rb"return \[\[(.*?)\]\]", (DEVICE_DIR / "server_ca.lua").read_bytes(), re.S).group(1)
 BASE = "https://device.example.test/prefix"
+FALLBACK = "https://backup.example.test/other"
 EPOCH = 1795100000
 TOKEN = "A" * 20 + "_-" + "b" * 21
 SESSION_ID, NEXT_SESSION_ID = "S" * 43, "T" * 43
@@ -46,10 +49,17 @@ GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
 def static_auth(**changes):
-    """Synthetic module data, never imported from an on-disk credential module."""
-    value = {"server_url": BASE, "identity_type": "imei", "identity_value": "012345678901234", "token": TOKEN}
+    """Build synthetic persisted credential data; never load an on-disk auth module."""
+    value = {"server_url": BASE, "identity_type": "imei", "identity_value": "012345678901234", "token": TOKEN,
+             "pairing_code": "01234567"}
     value.update(changes)
     return value
+
+
+class FlashIterator:
+    def __init__(self, keys):
+        self.keys, self.index = list(keys), 0
+
 
 
 def hello(*, session_id=SESSION_ID, device_id=AUTO_ID, **changes):
@@ -59,9 +69,12 @@ def hello(*, session_id=SESSION_ID, device_id=AUTO_ID, **changes):
     return message
 
 
-def ready_frame(*, session_id=SESSION_ID, heartbeat_seconds=60):
-    return {"type": "ready", "session_id": session_id, "capabilities": ["event.report", "sms.send"],
-            "journal": {"usable_slots": 16, "quarantined_slots": 0}, "heartbeat_seconds": heartbeat_seconds}
+def ready_frame(*, session_id=SESSION_ID, heartbeat_seconds=60, client_version=None):
+    frame = {"type": "ready", "session_id": session_id, "capabilities": ["event.report", "sms.send"],
+             "journal": {"usable_slots": 16, "quarantined_slots": 0}, "heartbeat_seconds": heartbeat_seconds}
+    if client_version is not None:
+        frame["client_version"] = client_version
+    return frame
 
 
 def server_frame(payload, opcode=1, fin=True, masked=False):
@@ -95,21 +108,22 @@ def assert_private_logs_redacted(test, device, *extra):
 
 
 class Harness:
-    """Real modules with virtual time, an explicit static-auth mock, and storage/HTTP tripwires.
+    """Real modules with virtual time, synthetic local credentials, and storage/HTTP tripwires.
 
     Standalone journal fixtures authorize a synthetic session unless disabled.
     Transport/integrated/main fixtures never bypass the reconciled v2 HELLO gate.
     """
     instances, boots = [], 0
-    SOURCE_MODULES = {"config", "main", "util_notify", "util_transport", "util_command", "util_ws", "util_sms", "util_mobile", "util_http"}
+    SOURCE_MODULES = {"config", "main", "util_notify", "util_auth", "util_transport", "util_command", "util_ws", "util_sms", "util_mobile", "util_http"}
     PUBLIC_MODULES = SOURCE_MODULES | {"lbsLoc", "libnet", "server_ca", "util_location"}
 
     def __init__(self, *, mode="journal", online=True, clock=True, registration=1,
                  handshake="valid", heartbeat=60, ack_events=False, ack_results=False,
-                 tls_config=True, tls_connect=True, ca=None, base=BASE,
+                 tls_config=True, tls_connect=True, ca=None, base=BASE, fallback=None,
                  imei="012345678901234", sn="SN-001", secure_random=True,
                  authorize_journal=True, session_id=SESSION_ID, hello_message=None, auth=DEFAULT_AUTH,
-                 bsp="OFFLINE"):
+                 auth_store=None, fskv_mode="ok", random_chunks=None, bsp="OFFLINE", rom_libraries=False,
+                 before_main=None):
         Harness.instances.append(self)
         Harness.boots += 1
         self.boot = Harness.boots
@@ -119,28 +133,50 @@ class Harness:
         self.imei, self.sn, self.imei_reads, self.sn_reads = imei, sn, 0, 0
         self.identity_exception = False
         self.secure_random, self.random_lengths = secure_random, []
+        self.random_chunks = {length: list(chunks) for length, chunks in (random_chunks or {}).items()}
         self.ca = CA if ca is None else ca
         self.ms, self.epoch, self.online = 0, EPOCH if clock else 0, online
         self.registration, self.registration_reads, self.registration_exception = registration, 0, False
         self.gpio_setups, self.gpio_writes, self.gpio_levels, self.ws_ready_events = [], [], {}, []
         self.gpio_reads, self.powerkey_events = [], []
         self.http, self.requests, self.raw_tx, self.frames, self.sockets, self.connects, self.logs = [], [], [], [], [], [], []
-        self.storage_calls, self.source_reads, self.auth_requires = [], [], 0
+        self.storage_calls, self.credential_storage_calls, self.source_reads, self.auth_requires = [], [], [], 0
+        self.fskv_mode = fskv_mode
+        self.auth_store = auth_store if auth_store is not None else {}
+        if auth_store is None and (auth is not DEFAULT_AUTH or mode not in ("integrated", "main")):
+            source_auth = static_auth() if auth is DEFAULT_AUTH else auth
+            capsule = ({"version": 1, "url": source_auth.get("server_url"), "identity_type": source_auth.get("identity_type"),
+                        "identity_value": source_auth.get("identity_value"), "token": source_auth.get("token"),
+                        "pairing_code": source_auth.get("pairing_code", "01234567")} if isinstance(source_auth, dict) else source_auth)
+            try: self.auth_store[b"relay_auth"] = json.dumps(capsule, separators=(",", ":")).encode()
+            except (TypeError, ValueError): self.auth_store[b"relay_auth"] = b"invalid"
+        self.fskv_initialized = False
+        self.fskv_key_scans = 0
         self.sms_calls, self.remote_commands, self.ntp_calls, self.random_count = [], [], 0, 0
         self.fail_encode = None
         self.expected_device_id = AUTO_ID
         self.sms_return, self.sms_exception, self.ntp_sets_time = True, False, False
         self.handshake, self.ack_events, self.ack_results = handshake, ack_events, ack_results
+        self.handshakes, self.unreachable_hosts = {}, set()
         self.tls_config_ok, self.tls_connect_ok, self.tx_full = tls_config, tls_connect, False
         self.connect_immediate, self.tx_immediate = True, True
         self.send_hello, self.auto_pong, self.on_ready = True, True, []
         self.session_id, self.first_session_id, self.hello_message = session_id, session_id, hello_message
         self.event_acks, self.result_acks, self.tls_configs = [], [], []
-        self.auth_data = copy.deepcopy(static_auth() if auth is DEFAULT_AUTH else auth)
-        self.auth = self.table(self.auth_data)
+        self.auth_data = None if auth is DEFAULT_AUTH else copy.deepcopy(auth)
+        if auth is DEFAULT_AUTH and auth_store is not None and b"relay_auth" in self.auth_store:
+            try:
+                capsule = json.loads(self.auth_store[b"relay_auth"])
+                self.auth_data = {"server_url": capsule.get("url"), "identity_type": capsule.get("identity_type"),
+                                  "identity_value": capsule.get("identity_value"), "token": capsule.get("token"),
+                                  "pairing_code": capsule.get("pairing_code")}
+            except (TypeError, UnicodeError, json.JSONDecodeError):
+                self.auth_data = None
+        self.auth = self.table(self.auth_data or {})
         globals_ = self.lua.globals()
         callbacks = {
-            "PY_storage": self.storage, "PY_auth": self.auth_module,
+            "PY_storage": self.storage, "PY_fskv_init": self.fskv_init, "PY_fskv_get": self.fskv_get,
+            "PY_fskv_set": self.fskv_set, "PY_fskv_iter": self.fskv_iter, "PY_fskv_next": self.fskv_next,
             "PY_encode": self.encode, "PY_log": self.capture_log,
             "PY_decode": lambda value: self.table(json.loads(value)),
             "PY_sha": lambda value: hashlib.sha256(value).hexdigest().encode(),
@@ -176,13 +212,20 @@ class Harness:
                     return function(...) return PY_storage(namespace.."."..api) end
                 end})
             end
-            fskv, io = forbidden("fskv"), forbidden("io")
+            fskv = {
+                init=function() return PY_fskv_init() end,
+                get=function(key) return PY_fskv_get(key) end,
+                set=function(key, value) return PY_fskv_set(key, value) end,
+                iter=function() return PY_fskv_iter() end,
+                next=function(iterator) return PY_fskv_next(iterator) end,
+            }
+            io = forbidden("io")
             os.remove=function(...) return PY_storage("os.remove") end
             os.rename=function(...) return PY_storage("os.rename") end
             os.execute=function(...) return PY_storage("os.execute") end
-            json = {encode=PY_encode, decode=PY_decode}
-            crypto = {sha256=PY_sha, sha1=PY_sha1,
-                trng=function(length) return PY_random(length) end, base64_encode=PY_base64}
+            json = {encode=function(value) return PY_encode(value) end, decode=function(value) return PY_decode(value) end}
+            crypto = {sha256=function(value) return PY_sha(value) end, sha1=function(value) return PY_sha1(value) end,
+                trng=function(length) return PY_random(length) end, base64_encode=function(value) return PY_base64(value) end}
             mobile = {imei=function() return PY_imei() end, sn=function() return PY_sn() end,
                 imsi=function() return "460001234567890" end, simid=function() return 0 end,
                 status=function() return PY_registration() end,
@@ -292,7 +335,6 @@ class Harness:
             MODULES = {sys=sys, sysplus={},
                 util_location={get=function() end, refresh=function() end}}
             function require(name)
-                if name == "device_auth" then return PY_auth() end
                 if name == "server_ca" then return CA_BUNDLE end
                 if MODULES[name] then return MODULES[name] end
                 local chunk, err = load(PY_source(name), "@"..name..".lua", "t", _G)
@@ -302,8 +344,14 @@ class Harness:
             end
             config = require "config"
         """)
+        if rom_libraries:
+            # Lupa exposes these read-only mappings as indexable Lua userdata, like LuatOS ROM libraries.
+            for name in (b"fskv", b"json"):
+                globals_[name] = MappingProxyType(dict(globals_[name].items()))
         self.cfg = globals_[b"config"]
         self.cfg[b"SERVER_URL"] = base.encode()
+        if fallback is not None:
+            self.cfg[b"WSS_FALLBACK_URL"] = fallback.encode()
         self.cfg[b"WSS_HEARTBEAT_SECONDS"] = heartbeat
         self.cfg[b"SMS_SEND_TIMEOUT_MS"] = 30000
         if ca is not None:
@@ -313,12 +361,14 @@ class Harness:
             self.lua.execute(b"""
                 local module = require "util_transport"
                 local start = module.start
-                module.start = function(client)
-                    TEST_TRANSPORT = start(client)
+                module.start = function(...)
+                    TEST_TRANSPORT = start(...)
                     return TEST_TRANSPORT
                 end
             """)
             if mode == "main":
+                if before_main is not None:
+                    before_main(self)
                 self.lua.execute(self.source(b"main"))
                 self.notify = globals_[b"util_notify"]
             else:
@@ -329,9 +379,12 @@ class Harness:
                 self.client = self.transport[b"client"]
                 self.journal = self.transport[b"commands"]
         else:
-            self.client = self.table({"base": base, "ca": self.ca, "scope": self.scope,
-                                      "device_id": AUTO_ID, "token": TOKEN,
-                                      "identity_type": "imei", "identity_value": "012345678901234"})
+            auth_value = static_auth() if auth is DEFAULT_AUTH else auth
+            self.auth_data = copy.deepcopy(auth_value)
+            self.client = self.table({"base": base, "fallback": fallback, "ca": self.ca, "scope": self.scope,
+                                      "device_id": auto_id(auth_value["identity_type"], auth_value["identity_value"]),
+                                      "token": auth_value["token"], "pairing_code": auth_value.get("pairing_code", "01234567"),
+                                      "identity_type": auth_value["identity_type"], "identity_value": auth_value["identity_value"]})
             globals_[b"TEST_CLIENT"] = self.client
             self.lua.execute(b"""
                 TEST_CLIENT.is_current=function() return config.SERVER_URL==TEST_CLIENT.base end
@@ -346,20 +399,70 @@ class Harness:
                     self.authorize(session_id)
         globals_[b"TEST_JOURNAL"] = self.journal
 
+    @staticmethod
+    def public_source_path(name):
+        if name == "config":
+            return ROOT / "config.example.lua"
+        return DEVICE_DIR / f"{name}.lua"
+
     def source(self, name):
         name = name.decode()
         self.source_reads.append(name)
+        if name == "util_auth": self.auth_requires += 1
         if name not in self.SOURCE_MODULES:
             raise AssertionError("Attempted to load an unapproved source module")
-        return (ROOT / (name + ".lua")).read_bytes()
+        return self.public_source_path(name).read_bytes()
 
     def storage(self, api):
         self.storage_calls.append(api.decode())
-        raise AssertionError("Application attempted forbidden storage API")
+        raise AssertionError("Application attempted forbidden non-credential storage API")
 
-    def auth_module(self):
-        self.auth_requires += 1
-        return self.auth
+    def fskv_init(self):
+        self.credential_storage_calls.append("init")
+        if self.fskv_mode in ("init_false", "init_error"):
+            if self.fskv_mode == "init_error": raise RuntimeError(PRIVATE_ERROR)
+            return False
+        self.fskv_initialized = True
+        return True
+
+    def fskv_get(self, key):
+        key = key.decode() if isinstance(key, bytes) else str(key)
+        self.credential_storage_calls.append(("get", key))
+        if not self.fskv_initialized or self.fskv_mode == "get_error": raise RuntimeError(PRIVATE_ERROR)
+        if self.fskv_mode == "get_nil": return None
+        value = self.auth_store.get(key.encode())
+        if self.fskv_mode == "readback_mismatch" and self.credential_storage_calls.count(("get", key)) > 1:
+            return b"wrong"
+        return value
+
+    def fskv_set(self, key, value):
+        key = key.decode() if isinstance(key, bytes) else str(key)
+        value = value if isinstance(value, bytes) else str(value).encode()
+        self.credential_storage_calls.append(("set", key))
+        if not self.fskv_initialized or self.fskv_mode == "set_error": raise RuntimeError(PRIVATE_ERROR)
+        if self.fskv_mode == "set_false": return False
+        self.auth_store[key.encode()] = value
+        if key == "relay_auth":
+            capsule = json.loads(value)
+            self.auth_data = {"server_url": capsule["url"], "identity_type": capsule["identity_type"],
+                              "identity_value": capsule["identity_value"], "token": capsule["token"],
+                              "pairing_code": capsule["pairing_code"]}
+        return True
+
+    def fskv_iter(self):
+        self.credential_storage_calls.append("iter")
+        if not self.fskv_initialized or self.fskv_mode in ("iter_unavailable", "iter_error"):
+            raise RuntimeError(PRIVATE_ERROR)
+        return FlashIterator(sorted(key.decode() for key in self.auth_store))
+
+    def fskv_next(self, iterator):
+        self.credential_storage_calls.append("next")
+        if self.fskv_mode == "next_error": raise RuntimeError(PRIVATE_ERROR)
+        if not isinstance(iterator, FlashIterator): raise TypeError("bad FSKV iterator")
+        if iterator.index >= len(iterator.keys): return None
+        value = iterator.keys[iterator.index]
+        iterator.index += 1
+        return value.encode()
 
     def python(self, value):
         if isinstance(value, bytes):
@@ -397,6 +500,8 @@ class Harness:
         self.random_lengths.append(length)
         if not self.secure_random:
             return None
+        if self.random_chunks.get(length):
+            return self.random_chunks[length].pop(0)
         seed = hashlib.sha256(f"offline-only:{self.boot}:{self.random_count}".encode()).digest()
         return (seed * (length // 32 + 1))[:length]
 
@@ -466,6 +571,7 @@ class Harness:
         return self.sms_return
 
     def create(self, callback):
+        assert all(sock["closed"] for sock in self.sockets), "A device can have only one open WSS socket"
         ctrl = self.lua.table_from({b"id": len(self.sockets)})
         self.sockets.append({"ctrl": ctrl, "callback": callback, "incoming": bytearray(), "closed": False})
         return ctrl
@@ -480,8 +586,11 @@ class Harness:
         return self.tls_config_ok
 
     def connect(self, ctrl, host, port, ipv6):
-        self.connects.append((host.decode(), port, ipv6))
-        return self.tls_connect_ok, self.tls_connect_ok and self.connect_immediate
+        hostname = host.decode()
+        self.connects.append((hostname, port, ipv6))
+        self.socket(ctrl)["host"] = hostname
+        connected = self.tls_connect_ok and hostname not in self.unreachable_hosts
+        return connected, connected and self.connect_immediate
 
     def tx(self, ctrl, data):
         sock = self.socket(ctrl)
@@ -492,18 +601,23 @@ class Harness:
             headers = dict(line.decode().split(": ", 1) for line in data.split(b"\r\n")[1:] if b": " in line)
             identity_type, identity_value = headers.get("X-Relay-Identity-Type"), headers.get("X-Relay-Identity-Value")
             assert identity_type in ("imei", "sn") and identity_value, "WS enrollment requires prepared identity headers"
-            assert headers.get("Authorization") == "Bearer " + self.auth_data["token"], "WS must use the static token"
+            assert headers.get("Authorization") == "Bearer " + self.auth_data["token"], "WS must use the unique persisted device token"
             assert identity_type == self.auth_data["identity_type"] and identity_value == self.auth_data["identity_value"]
+            assert headers.get("X-Relay-Claim-Code") == self.auth_data["pairing_code"]
             self.expected_device_id = auto_id(identity_type, identity_value)
             self.requests.append({"headers": headers, "device_id": self.expected_device_id})
             index = len(self.requests) - 1
             self.session_id = self.first_session_id if index == 0 else NEXT_SESSION_ID if index == 1 else base64.urlsafe_b64encode(hashlib.sha256(f"session:{self.boot}:{index}".encode()).digest()).decode().rstrip("=")
             key = re.search(rb"Sec-WebSocket-Key: ([^\r]+)", data).group(1)
             expected = base64.b64encode(hashlib.sha1(key + GUID).digest())
-            if self.handshake == "404":
+            handshake = self.handshakes.get(sock["host"], self.handshake)
+            if handshake == "404":
                 response = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+            elif handshake == "202":
+                body = b'{"ok":false,"pending":true,"enrollment_pending":true}'
+                response = b"HTTP/1.1 202 Accepted\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
             else:
-                value = expected if self.handshake == "valid" else b"wrong"
+                value = expected if handshake == "valid" else b"wrong"
                 response = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: " + value + b"\r\n\r\n"
                 if self.send_hello:
                     message = self.hello_message if self.hello_message is not None else hello(session_id=self.session_id, device_id=self.expected_device_id)
@@ -1211,6 +1325,43 @@ class TransportTests(OfflineTestCase):
         lost_pong.advance(60000)
         lost_pong.advance(20000)
         self.assertFalse(lost_pong.transport[b"ready"])
+
+    def test_heartbeat_timeout_immediately_switches_to_backup(self):
+        device = Harness(mode="transport", fallback=FALLBACK)
+        device.auto_pong = False
+        device.drive()
+        device.advance(60000)
+        self.assertEqual(len(device.connects), 1)
+        device.auto_pong = True
+        device.advance(20000)
+        self.assertTrue(device.transport[b"ready"])
+        self.assertEqual([host for host, _, _ in device.connects], ["device.example.test", "backup.example.test"])
+        self.assertTrue(device.sockets[0]["closed"])
+        device.advance(60000)
+        self.assertEqual(len(device.connects), 2)
+        device.tls_connect_ok = False
+        device.socket_event("CLOSED")
+        self.assertEqual(device.connects[-1][0], "device.example.test")
+        device.tls_connect_ok = True
+        device.advance(device.next_deadline() - device.ms)
+        self.assertTrue(device.transport[b"ready"])
+        self.assertEqual(device.connects[-1][0], "backup.example.test")
+
+    def test_two_entry_failures_back_off_after_trying_each_entry_once(self):
+        device = Harness(mode="transport", fallback=FALLBACK, tls_connect=False)
+        device.drive()
+        waits = []
+        both = [("device.example.test", 443, False), ("backup.example.test", 443, False)]
+        for count in range(1, 10):
+            self.assertEqual(device.connects, both * count)
+            self.assertTrue(all(sock["closed"] for sock in device.sockets))
+            self.assertFalse(device.transport[b"ready"])
+            wait = device.next_deadline() - device.ms
+            waits.append(wait)
+            device.advance(wait)
+        self.assertTrue(all(4000 <= wait <= 300000 for wait in waits))
+        self.assertTrue(any(wait >= 200000 for wait in waits))
+        self.assertEqual(device.raw_tx, [])
 
     def test_scope_change_stops_old_credentials_commands_and_results(self):
         device = Harness(mode="integrated")

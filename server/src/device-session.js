@@ -32,10 +32,10 @@ export class DeviceSession {
         if (input.action === "nudge") return jsonResponse(await pushQueuedCommand(this.state, this.env, input.device_id));
         if (input.action === "presence") {
           const deviceId = deviceIdentifier(input.device_id);
+          if (input.now !== undefined && (!Number.isSafeInteger(input.now) || input.now < 0)) throw new HttpError(400, "心跳检查时间无效");
           const savedId = await this.state.storage.get("presence-device-id");
           if (savedId != null && savedId !== deviceId) throw new HttpError(404, "设备会话不存在");
-          await this.state.storage.put("presence-device-id", deviceId);
-          if (input.now !== undefined && (!Number.isSafeInteger(input.now) || input.now < 0)) throw new HttpError(400, "心跳检查时间无效");
+          if (savedId == null) await this.state.storage.put("presence-device-id", deviceId);
           return jsonResponse({ ok: true, connection: await refreshConnectionPresence(this.state, this.env, deviceId, input.now ?? Date.now()) });
         }
         if (input.action === "disconnect") return disconnectDeviceSockets(this.state, this.env);

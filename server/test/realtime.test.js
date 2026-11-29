@@ -5,12 +5,14 @@ import { readFileSync, readdirSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { convertV4MiniflareOptions, Log, LogLevel, Miniflare, Response as LocalResponse } from "miniflare";
+import { convertV4MiniflareOptions, coupleWebSocket, Log, LogLevel, Miniflare, Response as LocalResponse, WebSocketPair as LocalWebSocketPair } from "miniflare";
+import NodeWebSocket from "ws";
 import { digest, newToken } from "../src/security.js";
-import { closeDeviceConnection, runPresenceAlarm } from "../src/realtime.js";
+import { closeDeviceConnection } from "../src/realtime.js";
 import { splitMigrationSql } from "./helpers/migration-sql.js";
 
 const workerName = "realtime-test";
+const CLAIM_CODE = "01234567";
 
 function inbox(socket) {
   const waiting = [];
@@ -58,12 +60,12 @@ async function eventually(check, message = "Expected local state was not reached
 function barriers() {
   const armed = new Map();
   return {
-    arm(id, phase) {
+    arm(id, phase, { status = 200 } = {}) {
       let enter, release;
       const gate = {
         entered: new Promise((resolve) => { enter = resolve; }),
         released: new Promise((resolve) => { release = resolve; }),
-        release, done: false,
+        release, status, done: false,
       };
       gate.enter = enter;
       armed.set(`${id}:${phase}`, gate);
@@ -76,6 +78,7 @@ function barriers() {
         gate.done = true;
         gate.enter();
         await gate.released;
+        return new LocalResponse("{}", { status: gate.status });
       }
       return new LocalResponse("{}");
     },
@@ -83,9 +86,8 @@ function barriers() {
   };
 }
 
-// This test-only adapter pauses real D1 await boundaries through a local service
-// binding. It never changes SQL, credentials, rows, or query results. All socket
-// upgrades and callbacks run in the actual SQLite-backed Miniflare DO runtime.
+// The local service binding can pause or fail a D1 call before or after it commits.
+// Socket upgrades and callbacks run in the SQLite-backed Miniflare DO runtime.
 const testEntry = `
 import worker from "../src/index.js";
 import { DeviceSession as BaseSession } from "../src/device-session.js";
@@ -101,10 +103,11 @@ function wrapD1(target, gate) {
   }
   async function pause(phase, statements) {
     const device_id = statements.flatMap((item) => item.params).find((value) => typeof value === "string" && /^auto~[A-Za-z0-9_-]{43}$/.test(value));
-    await gate.fetch("https://local-await-gate.test/", {
+    const response = await gate.fetch("https://local-await-gate.test/", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ device_id, phase }),
     });
+    if (!response.ok) throw new Error("simulated D1 " + phase + " failure");
   }
   return {
     prepare(sql) { return statement(target.prepare(sql), sql); },
@@ -114,6 +117,9 @@ function wrapD1(target, gate) {
       const activation = statements.some(({ sql }) => /UPDATE\\s+device_registry\\s+SET\\s+command_session/i.test(sql));
       if (claim) await pause("before-claim", statements);
       if (activation) await pause("before-activate", statements);
+      if (statements.some(({ sql }) => sql.includes("WHEN status = 'submitted' OR ? = 'submitted'"))) {
+        await pause("before-result", statements);
+      }
       const results = await target.batch(statements.map((item) => item.raw));
       if (claim) await pause("after-claim", statements);
       if (activation) await pause("after-activate", statements);
@@ -123,6 +129,15 @@ function wrapD1(target, gate) {
 }
 export class DeviceSession extends BaseSession {
   constructor(state, env) { super(state, { ...env, DB: wrapD1(env.DB, env.RELAY_TEST_GATE) }); }
+
+  async fetch(request) {
+    if (new URL(request.url).pathname === "/test/presence-alarm") {
+      await this.state.storage.deleteAlarm();
+      await this.alarm();
+      return new Response(null, { status: 204 });
+    }
+    return super.fetch(request);
+  }
 }
 export default worker;
 `;
@@ -142,12 +157,24 @@ async function fixture(t) {
     serviceBindings: { RELAY_TEST_GATE: (request) => gates.fetch(request) },
     outboundService: async (request) => {
       sends.push({ url: request.url, body: await request.text() });
-      return new LocalResponse("{}", { status: 200 });
+      return gates.fetch(new Request("https://gate.test/outbound", {
+        method: "POST", body: JSON.stringify({ device_id: request.url, phase: "outbound" }),
+      }));
     },
     bindings: { ADMIN_PASSWORD: "realtime-local-test", APP_SECRET: "local-realtime-test-secret-at-least-32-characters" },
     cf: false, log: new Log(LogLevel.ERROR),
   }));
-  t.after(async () => { gates.releaseAll(); await runtime.dispose(); });
+  const sockets = [];
+  t.after(async () => {
+    gates.releaseAll();
+    await Promise.all(sockets.map((socket) => new Promise((resolve) => {
+      if (socket.readyState === 3) return resolve();
+      const timer = setTimeout(resolve, 500);
+      socket.addEventListener("close", () => { clearTimeout(timer); resolve(); }, { once: true });
+      try { socket.close(); } catch { clearTimeout(timer); resolve(); }
+    })));
+    await runtime.dispose();
+  });
   const database = await runtime.getD1Database("DB");
   const migrations = new URL("../migrations/", import.meta.url);
   for (const file of readdirSync(migrations).filter((name) => name.endsWith(".sql")).sort()) {
@@ -170,10 +197,49 @@ async function fixture(t) {
   const login = await api("/api/v1/admin/login", { method: "POST", body: { password: "realtime-local-test" } });
   assert.equal(login.status, 200);
   cookie = login.headers.get("Set-Cookie").split(";")[0];
-  async function upgrade(identity, token, id) {
+  async function approve(claimId) {
+    const page = await api("/api/v1/admin/device-claims", { admin: true });
+    assert.equal(page.status, 200, JSON.stringify(page.data));
+    const claim = page.data.items.find((item) => item.id === claimId);
+    assert.ok(claim, "the WSS claim must be visible to the test admin");
+    assert.equal(claim.state, "pending");
+    assert.equal(claim.pairing_code, CLAIM_CODE);
+    const result = await api(`/api/v1/admin/device-claims/${claim.id}/approve`, {
+      method: "POST", admin: true, body: { generation: claim.generation, pairing_code: claim.pairing_code },
+    });
+    assert.equal(result.status, 200, JSON.stringify(result.data));
+    assert.equal(result.data.item.state, "approved");
+    return result.data.item;
+  }
+  async function upgrade(identity, token, id, code = CLAIM_CODE) {
     const query = id === undefined ? "" : `?${new URLSearchParams({ device_id: id })}`;
-    return runtime.dispatchFetch(`http://relay.test/api/v1/device/ws${query}`, {
-      headers: { Upgrade: "websocket", Authorization: `Bearer ${token}`, "X-Relay-Identity-Type": "sn", "X-Relay-Identity-Value": identity },
+    const url = new URL(`/api/v1/device/ws${query}`, await runtime.ready);
+    assert.ok(["127.0.0.1", "localhost", "[::1]"].includes(url.hostname), "tests only connect to local Miniflare");
+    url.protocol = "ws:";
+    // Match enrollment-sqlite's owned handshake cleanup: dispatchFetch can leave
+    // non-101 upgrades alive and emit ECONNRESET after the runtime is disposed.
+    return new Promise((resolve, reject) => {
+      const ws = new NodeWebSocket(url, { headers: {
+        Host: "relay.test", Authorization: `Bearer ${token}`, "X-Relay-Identity-Type": "sn", "X-Relay-Identity-Value": identity,
+        ...(code === null ? {} : { "X-Relay-Claim-Code": code }),
+      } });
+      ws.on("error", reject);
+      ws.once("upgrade", () => {
+        const [client, server] = Object.values(new LocalWebSocketPair());
+        coupleWebSocket(ws, server).then(() => resolve(new LocalResponse(null, { status: 101, webSocket: client })), reject);
+      });
+      ws.once("unexpected-response", (request, response) => {
+        const chunks = [];
+        request.on("error", () => {});
+        response.on("error", reject);
+        response.socket?.on("error", () => {});
+        response.on("data", (chunk) => chunks.push(chunk));
+        response.on("end", () => {
+          resolve(new Response(Buffer.concat(chunks), { status: response.statusCode, headers: response.headers }));
+          request.destroy();
+          ws.terminate();
+        });
+      });
     });
   }
   async function presence(device, now) {
@@ -184,19 +250,43 @@ async function fixture(t) {
     });
     return { status: response.status, data: await response.json() };
   }
-  async function connect(identity, token = newToken(), id) {
-    const response = await upgrade(identity, token, id);
+  async function alarm(device) {
+    const namespace = await runtime.getDurableObjectNamespace("DEVICE_SESSION");
+    const response = await namespace.get(namespace.idFromName(device.id)).fetch("https://session.internal/test/presence-alarm");
+    assert.equal(response.status, 204);
+  }
+  async function accept(response) {
     assert.equal(response.status, 101, response.status === 101 ? "" : await response.text());
     const socket = response.webSocket;
+    sockets.push(socket);
+    socket.addEventListener("error", () => {});
     const next = inbox(socket);
-    t.after(() => { try { socket.close(); } catch {} });
     const hello = await next((value) => value.type === "hello");
     assert.equal(hello.protocol_version, 2);
     assert.equal(hello.reconciled, true);
     assert.match(hello.session_id, /^[A-Za-z0-9_-]{43}$/);
-    assert.equal(hello.device_id, `auto~${await digest(`sn:${identity.trim().toUpperCase()}`)}`);
     assert.equal(hello.heartbeat_seconds, 60);
     assert.ok(Number.isInteger(hello.server_time));
+    return { socket, next, hello };
+  }
+  async function connect(identity, token = newToken(), id) {
+    let response = await upgrade(identity, token, id);
+    if (response.status === 202) {
+      assert.equal(Boolean(response.webSocket), false, "pending enrollment cannot acquire a socket or hello");
+      assert.equal(response.headers.get("Retry-After"), "60");
+      const claim = await response.json();
+      assert.equal(claim.pending, true);
+      assert.equal(claim.enrollment_pending, true);
+      assert.equal(claim.state, "pending");
+      const record = await registry(claim.device_id);
+      assert.ok(!record || record.token_hash === null, "a pending claim has no bound token");
+      if (record) assert.equal(record.command_session, null, "a rebind cannot activate before approval");
+      await approve(claim.claim_id);
+      response = await upgrade(identity, token, id);
+    }
+    const { socket, next, hello } = await accept(response);
+    assert.equal(hello.device_id, `auto~${await digest(`sn:${identity.trim().toUpperCase()}`)}`);
+    assert.equal((await registry(hello.device_id)).token_hash, await digest(token));
     return { identity, token, id: hello.device_id, socket, next, hello };
   }
   async function queue(device, content = "本地模拟短信") {
@@ -216,12 +306,23 @@ async function fixture(t) {
     const record = await database.prepare("SELECT value FROM relay_records WHERE key = ?").bind(`events:${id}:${eventId}`).first();
     return record ? JSON.parse(record.value) : null;
   }
-  return { runtime, database, gates, sends, api, upgrade, connect, presence, queue, registry, command, latest, eventRecord };
+  return { runtime, database, gates, sends, api, approve, upgrade, accept, connect, presence, alarm, queue, registry, command, latest, eventRecord };
 }
 
-function ready(device, usable = 14, quarantined = 2, heartbeat_seconds = 60) {
+function ready(device, usable = 14, quarantined = 2, heartbeat_seconds = 60, client_version) {
   device.socket.send(JSON.stringify({ type: "ready", session_id: device.hello.session_id, capabilities: ["sms.send"],
-    journal: { usable_slots: usable, quarantined_slots: quarantined }, heartbeat_seconds }));
+    journal: { usable_slots: usable, quarantined_slots: quarantined }, heartbeat_seconds, client_version }));
+}
+
+async function readyWithEmptyQueue(fx, device) {
+  const claim = fx.gates.arm(device.id, "after-claim");
+  ready(device);
+  await eventually(() => claim.done, "Initial ready claim did not complete");
+  claim.release();
+}
+
+function commandIds(device) {
+  return device.next.history.filter(({ type }) => type === "command").map(({ command }) => command.id);
 }
 
 async function report(device, eventId, type = "device.test", data = {}, recovered = false, status = {}) {
@@ -235,10 +336,24 @@ async function report(device, eventId, type = "device.test", data = {}, recovere
 test("local D1 WSS v2 enrollment, durable ownership, races and recovered event routing", { timeout: 90_000 }, async (t) => {
   const fx = await fixture(t);
 
-  await t.test("first upgrade bootstraps identity and waits for durable activation before hello/101", async () => {
+  await t.test("first upgrade requires approval and then waits for durable activation before hello/101", async () => {
     const identity = "REALTIME-FRESH-BOOTSTRAP";
     const token = newToken();
     const id = `auto~${await digest(`sn:${identity}`)}`;
+    const initial = await fx.upgrade(identity, token);
+    assert.equal(initial.status, 202);
+    assert.equal(Boolean(initial.webSocket), false);
+    assert.equal(initial.headers.get("Retry-After"), "60");
+    const claim = await initial.json();
+    assert.equal(claim.device_id, id);
+    assert.equal(claim.state, "pending");
+    assert.equal(claim.pending, true);
+    assert.equal(claim.enrollment_pending, true);
+    assert.equal(await fx.registry(id), null);
+    assert.equal(await fx.latest(id), null);
+    const approved = await fx.approve(claim.claim_id);
+    assert.equal(approved.purpose, "initial");
+    assert.equal(approved.expires_at - Date.parse(approved.created_at) / 1000, 24 * 60 * 60);
     const gate = fx.gates.arm(id, "before-activate");
     let settled = false;
     const pending = fx.upgrade(identity, token).then((response) => { settled = true; return response; });
@@ -250,10 +365,7 @@ test("local D1 WSS v2 enrollment, durable ownership, races and recovered event r
     gate.release();
     const response = await pending;
     assert.equal(response.status, 101);
-    const socket = response.webSocket;
-    const next = inbox(socket);
-    t.after(() => { try { socket.close(); } catch {} });
-    const hello = await next((value) => value.type === "hello");
+    const { socket, next, hello } = await fx.accept(response);
     assert.deepEqual(Object.keys(hello).sort(), ["device_id", "heartbeat_seconds", "protocol_version", "reconciled", "server_time", "session_id", "type"]);
     assert.equal(hello.protocol_version, 2);
     assert.equal(hello.device_id, id);
@@ -270,7 +382,8 @@ test("local D1 WSS v2 enrollment, durable ownership, races and recovered event r
 
   await t.test("auto-answered p/q heartbeats keep a session online and silence expires only that connection", async () => {
     const device = await fx.connect("REALTIME-PRESENCE-LEASE");
-    ready(device, 14, 2, 60);
+    const version = "1.1.5-3gnet";
+    ready(device, 14, 2, 60, version);
     const queued = await fx.queue(device, "仅本地模拟的在途命令");
     await device.next((value) => value.type === "command");
     const commandBeforeExpiry = await fx.command(queued.command.id);
@@ -284,7 +397,9 @@ test("local D1 WSS v2 enrollment, durable ownership, races and recovered event r
     assert.equal(fresh.data.connection.state, "online");
     assert.equal(fresh.data.connection.heartbeat_seconds, 60);
     const currentList = await fx.api("/api/v1/admin/devices", { admin: true });
-    assert.equal(currentList.data.items.find(({ id }) => id === device.id).connection.state, "online");
+    const online = currentList.data.items.find(({ id }) => id === device.id).connection;
+    assert.equal(online.state, "online");
+    assert.equal(online.client_version, version);
 
     const registryBefore = await fx.registry(device.id);
     const stale = await fx.presence(device, pingAt + 120_000);
@@ -300,7 +415,9 @@ test("local D1 WSS v2 enrollment, durable ownership, races and recovered event r
     assert.ok(latest.last_seen);
     const listed = await fx.api("/api/v1/admin/devices", { admin: true });
     assert.equal(listed.status, 200);
-    assert.equal(listed.data.items.find(({ id }) => id === device.id).connection.state, "offline");
+    const offline = listed.data.items.find(({ id }) => id === device.id).connection;
+    assert.equal(offline.state, "offline");
+    assert.equal(offline.client_version, version);
 
     const slow = await fx.connect("REALTIME-PRESENCE-LEASE-300");
     slow.socket.send(JSON.stringify({ type: "ready", session_id: slow.hello.session_id,
@@ -361,13 +478,119 @@ test("local D1 WSS v2 enrollment, durable ownership, races and recovered event r
     assert.equal((await fx.command(wire.command.id)).status, "submitted");
   });
 
+  await t.test("the alarm recovers a lost nudge on the same ready WSS session", async () => {
+    const device = await fx.connect("REALTIME-LOST-NUDGE");
+    await readyWithEmptyQueue(fx, device);
+    const fail = fx.gates.arm(device.id, "before-claim", { status: 503 });
+    fail.release();
+    const first = await fx.queue(device);
+    assert.equal(fail.done, true);
+    assert.equal((await fx.command(first.command.id)).status, "queued");
+    assert.deepEqual(commandIds(device), []);
+    device.socket.send("p");
+    assert.equal(await device.next((value) => value === "q"), "q");
+
+    await fx.alarm(device);
+    const sent = await device.next((value) => value.type === "command");
+    assert.equal(sent.command.id, first.command.id);
+    assert.equal(sent.command.session_id, device.hello.session_id);
+    assert.equal((await fx.command(first.command.id)).status, "dispatched");
+
+    const second = await fx.queue(device, "第二条本地测试短信");
+    await fx.alarm(device);
+    assert.equal((await fx.command(second.command.id)).status, "queued");
+    device.socket.send(JSON.stringify({ type: "command_result", command_id: first.command.id, status: "submitted" }));
+    await device.next((value) => value.type === "command_result_ack");
+    await device.next((value) => value.type === "command" && value.command.id === second.command.id);
+    assert.deepEqual(commandIds(device), [first.command.id, second.command.id]);
+    assert.equal((await fx.registry(device.id)).command_session, device.hello.session_id);
+  });
+
+  await t.test("a lost claim response cannot cause an ambiguous dispatch to be resent", async () => {
+    const device = await fx.connect("REALTIME-AMBIGUOUS-CLAIM");
+    await readyWithEmptyQueue(fx, device);
+    const fail = fx.gates.arm(device.id, "after-claim", { status: 503 });
+    fail.release();
+    const first = await fx.queue(device);
+    assert.equal(fail.done, true);
+    assert.equal((await fx.command(first.command.id)).status, "dispatched");
+
+    const second = await fx.queue(device, "下次会话可发送的测试短信");
+    await fx.alarm(device);
+    await report(device, "still-connected-after-ambiguous-claim");
+    assert.deepEqual(commandIds(device), []);
+    assert.equal((await fx.command(second.command.id)).status, "queued");
+
+    const replacement = await fx.connect(device.identity, device.token, device.id);
+    assert.equal((await fx.command(first.command.id)).status, "unknown");
+    ready(replacement);
+    const sent = await replacement.next((value) => value.type === "command");
+    assert.equal(sent.command.id, second.command.id);
+    assert.equal(sent.command.session_id, replacement.hello.session_id);
+    assert.deepEqual(commandIds(replacement), [second.command.id]);
+  });
+
+  await t.test("validated missing and purged WSS results are discarded after D1 succeeds", async () => {
+    const device = await fx.connect("REALTIME-DISCARDED-RESULT");
+    await readyWithEmptyQueue(fx, device);
+    const queued = await fx.queue(device);
+    await device.next((value) => value.type === "command");
+    const result = { type: "command_result", command_id: queued.command.id, status: "submitted" };
+    device.socket.send(JSON.stringify(result));
+    const originalAck = await device.next((value) => value.type === "command_result_ack");
+    assert.equal(originalAck.discarded, undefined);
+
+    const preview = await fx.api("/api/v1/admin/history/preview", {
+      method: "POST", admin: true, body: { kind: "sms", mode: "all", device_id: device.id },
+    });
+    assert.equal(preview.status, 200, JSON.stringify(preview.data));
+    const cleanup = await fx.api("/api/v1/admin/history/cleanup", {
+      method: "POST", admin: true, body: { preview_token: preview.data.preview_token, confirm: "清空全部" },
+    });
+    assert.equal(cleanup.status, 200, JSON.stringify(cleanup.data));
+    const tombstone = await fx.command(queued.command.id);
+    assert.notEqual(tombstone.purged_at, null);
+    const http = await fx.api("/api/v1/device/command-results", {
+      method: "POST", token: device.token, body: { ...result, device_id: device.id },
+    });
+    assert.equal(http.status, 404);
+
+    const replacement = await fx.connect(device.identity, device.token, device.id);
+    await readyWithEmptyQueue(fx, replacement);
+    replacement.socket.send(JSON.stringify({ ...result, status: "invalid" }));
+    assert.equal((await replacement.next((value) => value.type === "error")).code, 400);
+    const fail = fx.gates.arm(device.id, "before-result", { status: 503 });
+    fail.release();
+    replacement.socket.send(JSON.stringify(result));
+    const error = await replacement.next((value) => value.type === "error");
+    assert.equal(error.code, 503);
+    assert.equal(error.command_id, result.command_id);
+    assert.equal(fail.done, true);
+    assert.equal(replacement.next.history.some((value) => value.type === "command_result_ack"), false);
+
+    for (const command_id of [result.command_id, randomUUID()]) {
+      replacement.socket.send(JSON.stringify({ ...result, command_id }));
+      const ack = await replacement.next((value) => value.type === "command_result_ack");
+      assert.deepEqual(ack, { type: "command_result_ack", ok: true, accepted: true, command_id, discarded: true });
+    }
+    assert.deepEqual(await fx.command(queued.command.id), tombstone);
+    const newer = await fx.queue(replacement, "清理后的本地测试短信");
+    await replacement.next((value) => value.type === "command" && value.command.id === newer.command.id);
+    replacement.socket.send(JSON.stringify({ ...result, command_id: newer.command.id }));
+    const ack = await replacement.next((value) => value.type === "command_result_ack");
+    assert.equal(ack.discarded, undefined);
+    assert.equal((await fx.command(newer.command.id)).status, "submitted");
+  });
+
   for (const phase of ["before-claim", "after-claim"]) {
     await t.test(`${phase} replacement fences stale claim/send and old callbacks cannot replace the new connection`, async () => {
       const device = await fx.connect(`REALTIME-RACE-${phase.toUpperCase()}`);
       const queued = await fx.queue(device, `本地 ${phase} 模拟`);
       const gate = fx.gates.arm(device.id, phase);
-      ready(device);
+      const version = "1.1.5-3gnet";
+      ready(device, 14, 2, 60, version);
       await Promise.race([gate.entered, delay(4000).then(() => { throw new Error("Claim barrier was not entered"); })]);
+      assert.equal((await fx.latest(device.id)).connection.client_version, version);
       const paused = await fx.command(queued.command.id);
       assert.equal(paused.status, phase === "before-claim" ? "queued" : "dispatched");
       const replacement = await fx.connect(device.identity, device.token, device.id);
@@ -384,8 +607,10 @@ test("local D1 WSS v2 enrollment, durable ownership, races and recovered event r
       const staleSessionCheck = await fx.presence(device, Date.now());
       assert.equal(staleSessionCheck.data.connection.session_id, replacement.hello.session_id);
       assert.equal(staleSessionCheck.data.connection.state, "online");
+      assert.equal(staleSessionCheck.data.connection.client_version, undefined);
       assert.equal(latest.connection.state, "online");
       assert.equal(latest.connection.ready, false);
+      assert.equal(latest.connection.client_version, undefined);
       assert.equal(device.next.history.filter((value) => value.type === "command").length, 0, "the stale socket cannot send the claimed command");
       if (phase === "before-claim") {
         assert.equal((await fx.command(queued.command.id)).status, "queued", "stale SQL cannot claim or retire the current queue");
@@ -412,7 +637,14 @@ test("local D1 WSS v2 enrollment, durable ownership, races and recovered event r
     await previous.next((value) => value.type === "command");
     const revoked = await fx.api(`/api/v1/admin/devices/${previous.id}/rebind`, { method: "POST", admin: true });
     assert.equal(revoked.status, 200);
+    assert.equal(revoked.data.item.enrollment_pending, true);
     assert.equal((await fx.command(oldQueued.command.id)).status, "unknown");
+    const unbound = await fx.registry(previous.id);
+    assert.equal(unbound.token_hash, null);
+    assert.equal(unbound.command_session, null);
+    const oldCredential = await fx.upgrade(previous.identity, previous.token, previous.id);
+    assert.equal(oldCredential.status, 409);
+    assert.equal(Boolean(oldCredential.webSocket), false);
     const current = await fx.connect(previous.identity, newToken(), previous.id);
     const newQueued = await fx.queue(current, "本地新会话模拟");
     ready(current);
@@ -437,6 +669,43 @@ test("local D1 WSS v2 enrollment, durable ownership, races and recovered event r
     assert.equal(latest.connection.state, "online");
     assert.equal(latest.connection.session_id, current.hello.session_id);
     assert.equal(latest.connection.command_ready, true);
+  });
+
+  await t.test("a slow notification does not hold the next WSS ACK or drop delivery on session replacement", async () => {
+    const device = await fx.connect("REALTIME-OVERLAPPING-NOTIFICATION");
+    ready(device);
+    const destination = "https://mock-notifications.test/slow-hook";
+    const channel = await fx.api("/api/v1/admin/channels", {
+      method: "POST", admin: true,
+      body: { name: "本地慢通知", type: "webhook", config: { url: destination, method: "POST", bodyType: "json", body: '{"body":"{{BODY}}"}' } },
+    });
+    assert.equal(channel.status, 201);
+    const channelId = channel.data.item.id;
+    const rule = await fx.api("/api/v1/admin/rules", {
+      method: "POST", admin: true,
+      body: { name: "本地延迟测试", device_ids: [device.id], event_types: ["sms.received"], channel_ids: [channelId] },
+    });
+    assert.equal(rule.status, 201);
+
+    const gate = fx.gates.arm(destination, "outbound");
+    const eventId = "sms-local-slow-delivery";
+    try {
+      await report(device, eventId, "sms.received", { sender: "10086", content: "本地延迟推送测试", sim_slot: 0 });
+      await eventually(() => gate.done, "Outbound request did not reach the local mock");
+      await report(device, "local-follow-up-during-delivery");
+      const replacement = await fx.connect(device.identity, device.token, device.id);
+      assert.notEqual(replacement.hello.session_id, device.hello.session_id);
+      await report(replacement, "local-follow-up-after-reconnect");
+    } finally {
+      gate.release();
+    }
+    const delivered = await eventually(async () => {
+      const row = await fx.database.prepare("SELECT value FROM relay_records WHERE key = ?")
+        .bind(`sent:${device.id}:${eventId}:${channelId}`).first();
+      return row && JSON.parse(row.value);
+    });
+    assert.equal(delivered.state, "sent");
+    assert.equal(delivered.attempts, 1);
   });
 
   await t.test("recovered boots retain their full archive/fingerprint without routes, while recovered SMS/calls still route", async () => {

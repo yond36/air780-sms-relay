@@ -1,8 +1,8 @@
 import { HttpError } from "./store.js";
 import { validateChannelConfig } from "./channels-config.js";
 import {
-  ChannelError, invalidResponse, postJson, requireBusinessSuccess, requireLength,
-  request, secondsToMs, sent, timeoutError, utf8Size,
+  ChannelError, invalidResponse, postJson, requireBusinessSuccess, requireHttpSuccess,
+  requireLength, request, secondsToMs, sent, timeoutError, utf8Size,
 } from "./channels-http.js";
 import { sendWebhook } from "./channels-webhook.js";
 
@@ -308,6 +308,14 @@ async function sendBark(config, message, context) {
   return sent(reply.status);
 }
 
+async function sendGotify(config, message, context) {
+  const payload = { title: message.title, message: message.body || message.title };
+  if (config.priority !== undefined) payload.priority = config.priority;
+  const reply = await postJson(context, `${config.baseUrl}/message`, payload, { "X-Gotify-Key": config.appToken }, { json: false });
+  requireHttpSuccess(reply);
+  return sent(reply.status);
+}
+
 async function sendTelegram(config, message, context) {
   const text = textMessage(message);
   charLimit(text, 4096);
@@ -357,7 +365,7 @@ const senders = {
   dingtalk_group: sendDingtalkGroup, dingtalk_app: sendDingtalkApp,
   wecom_group: sendWecomGroup, wecom_app: sendWecomApp,
   feishu_group: sendFeishuGroup, feishu_app: sendFeishuApp,
-  email: sendEmail, bark: sendBark, webhook: sendWebhook,
+  email: sendEmail, bark: sendBark, gotify: sendGotify, webhook: sendWebhook,
   telegram: sendTelegram, serverchan: sendServerchan, pushplus: sendPushplus,
 };
 

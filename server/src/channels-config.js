@@ -48,6 +48,11 @@ export const channelTypes = {
     field("baseUrl", "服务器根地址", "url", { required: false, placeholder: "https://api.day.app" }),
     field("deviceKey", "设备密钥", "password"),
   ] },
+  gotify: { label: "Gotify", fields: [
+    field("baseUrl", "服务器根地址", "url", { placeholder: "https://gotify.example.com" }),
+    field("appToken", "应用 Token", "password"),
+    field("priority", "优先级", "number", { required: false, signed: true, placeholder: "留空使用 Gotify 应用默认值" }),
+  ] },
   webhook: { label: "通用 Webhook", fields: [
     field("url", "目标 HTTPS 地址", "url", { placeholder: "https://example.com/notify" }),
     field("method", "HTTP 方法", "select", { required: false, options: ["POST", "GET", "PUT", "PATCH", "DELETE"] }),
@@ -88,6 +93,12 @@ function nativeWebhook(value, host, path, tokenKey) {
     url.search = "";
   }
   return url.href;
+}
+
+function serverBaseUrl(value, label) {
+  const url = httpsUrl(value, label);
+  if (url.search) throw new HttpError(400, `${label}不能包含查询参数`);
+  return url.origin + url.pathname.replace(/\/+$/, "");
 }
 
 function recipients(value, separator, limit, label, pattern = /^[^\s@]+$/u, allowAll = false) {
@@ -172,9 +183,11 @@ const normalize = {
     config.to = to.join(",");
   },
   bark(config) {
-    const url = httpsUrl(config.baseUrl ?? "https://api.day.app", "Bark 服务器根地址");
-    if (url.search) throw new HttpError(400, "Bark 服务器根地址不能包含查询参数");
-    config.baseUrl = url.origin + url.pathname.replace(/\/+$/, "");
+    config.baseUrl = serverBaseUrl(config.baseUrl ?? "https://api.day.app", "Bark 服务器根地址");
+  },
+  gotify(config) {
+    config.baseUrl = serverBaseUrl(config.baseUrl, "Gotify 服务器根地址");
+    if (!/^[\x21-\x7e]+$/.test(config.appToken)) throw new HttpError(400, "应用 Token 格式无效");
   },
   telegram(config) {
     if (!/^\d+:[\w-]+$/.test(config.botToken)) throw new HttpError(400, "Bot Token 格式无效");
@@ -189,10 +202,12 @@ const normalize = {
 };
 
 function normalizeField(spec, value) {
-  const { key, label, kind, options } = spec;
+  const { key, label, kind, options, signed } = spec;
   if (kind === "number") {
-    const number = typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value) : value;
-    if (!Number.isSafeInteger(number) || number <= 0) throw new HttpError(400, `${label}须为正整数`);
+    const number = typeof value === "string" && /^-?\d+$/.test(value.trim()) ? Number(value) : value;
+    if (!Number.isSafeInteger(number) || (!signed && number <= 0)) {
+      throw new HttpError(400, `${label}须为${signed ? "整数" : "正整数"}`);
+    }
     return number;
   }
   if (kind === "json" || kind === "textarea") return value;

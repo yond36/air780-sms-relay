@@ -43,13 +43,17 @@ local function accept(key)
     return base64(hash)
 end
 
-function util_ws.request(client)
+function util_ws.request(client, endpoint)
     if not client.is_current() or type(client.device_id) ~= "string" or #client.device_id > 80
         or type(client.token) ~= "string" or #client.token ~= 43 or not client.token:match("^[A-Za-z0-9_%-]+$")
+        or type(client.pairing_code) ~= "string" or #client.pairing_code ~= 8
+        or not client.pairing_code:match("^[0-9]+$")
         or (client.identity_type ~= "imei" and client.identity_type ~= "sn")
         or type(client.identity_value) ~= "string" or #client.identity_value < 3 or #client.identity_value > 64
         or not client.identity_value:match("^[A-Za-z0-9][A-Za-z0-9_.%-]+$") then return end
-    local authority, path = client.base:match("^https://([^/]+)(.*)$")
+    local base = endpoint or client.base
+    if type(base) ~= "string" or (base ~= client.base and base ~= client.fallback) then return end
+    local authority, path = base:match("^https://([^/]+)(.*)$")
     if not authority then return end
     local host, port = authority:match("^([A-Za-z0-9.%-]+):([0-9]+)$")
     host = host or authority:match("^([A-Za-z0-9.%-]+)$")
@@ -68,7 +72,8 @@ function util_ws.request(client)
         .. "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " .. key
         .. "\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer " .. client.token
         .. "\r\nX-Relay-Identity-Type: " .. client.identity_type
-        .. "\r\nX-Relay-Identity-Value: " .. client.identity_value .. "\r\n\r\n"
+        .. "\r\nX-Relay-Identity-Value: " .. client.identity_value
+        .. "\r\nX-Relay-Claim-Code: " .. client.pairing_code .. "\r\n\r\n"
     if #request > MAX_HEADER then return end
     return request, expected, host, port
 end
@@ -249,12 +254,46 @@ function Ws:read()
     return chunk
 end
 
-function util_ws.open(client, wake)
-    local request, expected, host, port = util_ws.request(client)
+function Ws:handshake(request, expected, host, port)
+    if socket.debug then socket.debug(self.ctrl, false) end
+    -- 绝不能删除 CA 参数、改用 verify=0，或为了连接成功改为 IP 地址。
+    local configured, success = pcall(socket.config, self.ctrl, nil, false, true, nil, nil, nil, self.client.ca)
+    if not configured or success ~= true then return false, "tls_config" end
+    local connected, immediate = socket.connect(self.ctrl, host, port, false)
+    if not connected then return false, "tls_connect" end
+    if immediate then self.connect_result = 0 end
+    if not self:await("connect_result", TIMEOUT) then return false, "tls_connect" end
+    if not self:tx(request) then return false, "upgrade_tx" end
+
+    local buffer, deadline = "", util_ws.now() + TIMEOUT
+    while util_ws.now() < deadline and self.client.is_current() do
+        local chunk = self:read()
+        if not chunk then break end
+        buffer = buffer .. chunk
+        local ending = buffer:find("\r\n\r\n", 1, true)
+        if ending then
+            if ending + 3 > MAX_HEADER then return false, "header_limit" end
+            local valid, err = util_ws.upgrade(buffer:sub(1, ending + 3), expected)
+            if not valid then return false, err end
+            -- Upgrade 与首个 hello 可能在同一 TCP 包内，绝不能丢掉头部后的字节。
+            self.initial = buffer:sub(ending + 4)
+            return true
+        end
+        if #buffer > MAX_HEADER then return false, "header_limit" end
+        if chunk == "" and not self:wait(math.ceil(deadline - util_ws.now())) then break end
+    end
+    return false, "upgrade_timeout"
+end
+
+function util_ws.open(client, wake, endpoint)
+    local request, expected, host, port = util_ws.request(client, endpoint)
     if not request then return nil, "ws_parameters" end
     if type(client.ca) ~= "string" or not client.ca:find("-----BEGIN CERTIFICATE-----", 1, true)
         or not socket.create or not socket.config or not zbuff then return nil, "tls_unavailable" end
-    local ws = setmetatable({ client = client, wake = wake, decoder = util_ws.decoder() }, Ws)
+    -- 先分配接收缓冲，避免失败时留下持有 ws 的原生 socket 回调。
+    local buff = zbuff.create(READ_CHUNK)
+    if not buff then return nil, "rx_alloc" end
+    local ws = setmetatable({ client = client, wake = wake, decoder = util_ws.decoder(), buff = buff }, Ws)
     local ok, ctrl = pcall(socket.create, socket.LWIP_GP, function(_, event, code)
         if ws.closed then return end
         code = tonumber(code) or 0
@@ -264,36 +303,12 @@ function util_ws.open(client, wake)
         sys.publish(wake)
     end)
     if not ok or not ctrl then return nil, "socket_create" end
-    ws.ctrl, ws.buff = ctrl, zbuff.create(READ_CHUNK)
-    if socket.debug then socket.debug(ctrl, false) end
-    -- 绝不能删除 CA 参数、改用 verify=0，或为了连接成功改为 IP 地址。
-    local configured, success = pcall(socket.config, ctrl, nil, false, true, nil, nil, nil, client.ca)
-    if not configured or success ~= true then ws:close(); return nil, "tls_config" end
-    local connected, immediate = socket.connect(ctrl, host, port, false)
-    if not connected then ws:close(); return nil, "tls_connect" end
-    if immediate then ws.connect_result = 0 end
-    if not ws:await("connect_result", TIMEOUT) then ws:close(); return nil, "tls_connect" end
-    if not ws:tx(request) then ws:close(); return nil, "upgrade_tx" end
-
-    local buffer, deadline = "", util_ws.now() + TIMEOUT
-    while util_ws.now() < deadline and client.is_current() do
-        local chunk = ws:read()
-        if not chunk then break end
-        buffer = buffer .. chunk
-        local ending = buffer:find("\r\n\r\n", 1, true)
-        if ending then
-            if ending + 3 > MAX_HEADER then ws:close(); return nil, "header_limit" end
-            local valid, err = util_ws.upgrade(buffer:sub(1, ending + 3), expected)
-            if not valid then ws:close(); return nil, err end
-            -- Upgrade 与首个 hello 可能在同一 TCP 包内，绝不能丢掉头部后的字节。
-            ws.initial = buffer:sub(ending + 4)
-            return ws
-        end
-        if #buffer > MAX_HEADER then ws:close(); return nil, "header_limit" end
-        if chunk == "" and not ws:wait(math.ceil(deadline - util_ws.now())) then break end
-    end
+    ws.ctrl = ctrl
+    local called, upgraded, err = pcall(ws.handshake, ws, request, expected, host, port)
+    if called and upgraded then return ws end
+    -- 握手失败或抛异常都释放控制器，备用入口才能打开自己的 socket。
     ws:close()
-    return nil, "upgrade_timeout"
+    return nil, called and err or "ws_exception"
 end
 
 return util_ws

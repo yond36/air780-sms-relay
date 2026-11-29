@@ -1,5 +1,5 @@
 import { channelTypes, sendChannel, validateChannelConfig } from "./channels.js";
-import { dataStore } from "./db.js";
+import { dataStore, decideDeviceClaim, listDeviceClaims } from "./db.js";
 import { getSms, listSms, queueSms } from "./sms.js";
 import { closeDeviceConnection, notifyDeviceCommands, refreshDevicePresence } from "./realtime.js";
 import { rescheduleDelivery } from "./delivery.js";
@@ -106,7 +106,15 @@ function normalizeRule(input) {
 async function normalizeResource(env, resource, input, id, current) {
   if (resource === "jobs" || resource === "rules") {
     const item = resource === "jobs" ? normalizeJob(input) : normalizeRule(input);
-    await checkReferences(dataStore(env), item);
+    const store = dataStore(env);
+    if (item.kind === "sms") {
+      if (item.enabled) {
+        const record = await store.getDeviceRecord(item.device_id);
+        if (!record?.hash || record.deleted || !record.device.enabled) throw new HttpError(400, "请选择已批准且启用的发送设备");
+      }
+    } else {
+      await checkReferences(store, item);
+    }
     return item;
   }
   const name = text(input.name, "名称", { required: true });
@@ -119,6 +127,15 @@ async function normalizeResource(env, resource, input, id, current) {
 async function presentResource(env, resource, items) {
   if (resource === "devices") return refreshDevicePresence(env, await deviceSnapshots(dataStore(env), items));
   if (resource === "channels") return Promise.all(items.map((item) => publicChannel(env, item)));
+  if (resource === "jobs") {
+    const names = items.filter(({ kind }) => kind === "sms").map(({ device_id }) => keys.device(device_id));
+    if (names.length) {
+      const devices = await getMany(dataStore(env), names);
+      return items.map((item) => item.kind === "sms" ? {
+        ...item, device_name: devices.get(keys.device(item.device_id))?.name ?? item.device_id,
+      } : item);
+    }
+  }
   return items;
 }
 
@@ -227,6 +244,15 @@ async function resourceRoute(request, url, env, resource, id, action) {
   throw new HttpError(405, "此接口不支持该请求方法");
 }
 
+async function deviceClaimRoute(request, url, env, id, action) {
+  if (!id && !action && request.method === "GET") return jsonResponse(await listDeviceClaims(env, url.searchParams));
+  if (!id || !["approve", "reject", "reopen"].includes(action)) throw new HttpError(404, "申请接口不存在");
+  if (request.method !== "POST") throw new HttpError(405, "请使用 POST 处理设备申请");
+  const { item, changed } = await decideDeviceClaim(env, id, action, await readBody(request, 1024));
+  if (action === "approve" && changed) await closeDeviceConnection(env, item.device_id);
+  return jsonResponse({ ok: true, item });
+}
+
 async function eventTemplateRoute(request, env, type) {
   if (type && !eventTypes.some(({ id }) => id === type)) throw new HttpError(404, "事件类型不存在");
   if (request.method !== "GET" && (!type || !["PUT", "DELETE"].includes(request.method))) {
@@ -280,7 +306,7 @@ async function eventRoute(request, url, kv, deviceId, eventId, action) {
 
 export async function adminRoute(request, url, env, parts) {
   const [resource, id, action, eventAction, ...extra] = parts;
-  requireSameOrigin(request);
+  requireSameOrigin(request, env.ADMIN_PUBLIC_ORIGIN);
   if (resource === "login" && parts.length === 1 && request.method === "POST") {
     const input = await readBody(request, MAX_ADMIN_BYTES);
     await authenticateAdmin(env, text(input.password, "管理员密码", { max: 1024, trim: false, required: true }));
@@ -291,6 +317,7 @@ export async function adminRoute(request, url, env, parts) {
     return jsonResponse({ ok: true }, 200, { "Set-Cookie": sessionCookie(request, "") });
   }
   await requireAdmin(request, env);
+  if (["device-claims", "claims"].includes(resource) && parts.length <= 3) return deviceClaimRoute(request, url, env, id, action);
   if (resource === "retention" && parts.length === 1) {
     if (request.method === "GET") return jsonResponse(await getRetentionPolicy(env));
     if (request.method === "PUT") return jsonResponse(await saveRetentionPolicy(env, await readBody(request, MAX_ADMIN_BYTES)));

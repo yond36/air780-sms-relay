@@ -94,7 +94,10 @@ export async function dispatchEvent(env, event, { now = Date.now, limit = MAX_SW
   for (const [index, result] of results.entries()) {
     if (result.status === "fulfilled" && result.value) states[due[index].index] = result.value;
   }
-  if (states.every(isTerminal)) await kv.delete(keys.pending(event.device_id, event.event_id));
+  if (states.every(isTerminal)) {
+    if (kv.clearEventPendingIfComplete) await kv.clearEventPendingIfComplete(event.device_id, event.event_id);
+    else await kv.delete(keys.pending(event.device_id, event.event_id));
+  }
   return due.length;
 }
 

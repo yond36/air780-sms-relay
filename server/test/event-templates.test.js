@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import worker from "../src/index.js";
 import { dataStore } from "../src/db.js";
-import { dispatchEvent } from "../src/delivery.js";
-import { acceptDeviceEvent, makeRoutes, normalizeEvent } from "../src/events.js";
+import { dispatchEvent, rescheduleDelivery } from "../src/delivery.js";
+import { acceptDeviceEvent, makeRoutes, normalizeEvent, recordEvent } from "../src/events.js";
 import { keys, putJson } from "../src/store.js";
 import { defaultTemplate, eventTypes, renderMessage, sampleEvent } from "../src/templates.js";
 import { clock, d1Fixture } from "./helpers/d1-sqlite.js";
@@ -319,4 +319,31 @@ test("saved routes and retries keep their original message after event default e
   assert.deepEqual(sends, [originalMessage, originalMessage]);
   assert.ok(await fx.store.get(keys.sent(device.id, event.event_id, channel.id), "json"));
   assert.deepEqual((await fx.store.get(keys.event(device.id, event.event_id), "json")).routes, originalRoutes);
+});
+
+test("finishing a dispatch preserves a concurrent manual retry's pending marker", async (t) => {
+  const time = clock(t);
+  const fx = fixture(t);
+  const event = { device_id: "local-device", event_id: "manual-retry", type: "device.test", data: {}, status: {} };
+  const channelId = "local-channel";
+  const { item } = await recordEvent(fx.env, event, async () => [{
+    channel_id: channelId, channel_name: "测试渠道", message: { title: "测试", body: "投递" },
+  }], { now: time.now() });
+  const deliveryKey = keys.delivery(event.device_id, event.event_id, channelId);
+  const pendingKey = keys.pending(event.device_id, event.event_id);
+  await putJson(fx.store, deliveryKey, { state: "failed", attempts: 1 }, item.expires_at);
+
+  const clear = fx.store.clearEventPendingIfComplete.bind(fx.store);
+  const concurrentRetry = t.mock.method(fx.store, "clearEventPendingIfComplete", async (...ids) => {
+    await rescheduleDelivery(fx.store, item, channelId, time.now());
+    await clear(...ids);
+  });
+  assert.equal(await dispatchEvent(fx.env, item, { now: time.now }), 0);
+  assert.equal((await fx.store.get(deliveryKey, "json")).state, "retry");
+  assert.ok(await fx.store.get(pendingKey, "json"));
+
+  concurrentRetry.mock.restore();
+  await putJson(fx.store, keys.sent(event.device_id, event.event_id, channelId), { state: "sent" }, item.expires_at);
+  assert.equal(await dispatchEvent(fx.env, item, { now: time.now }), 0);
+  assert.equal(await fx.store.get(pendingKey, "json"), null);
 });

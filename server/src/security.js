@@ -90,11 +90,13 @@ export async function requireAdmin(request, env, now = Date.now()) {
   throw new HttpError(401, "请登录管理页");
 }
 
-export function requireSameOrigin(request) {
+export function requireSameOrigin(request, publicOrigin) {
   if (request.method === "GET" || request.method === "HEAD") return;
   const expected = new URL(request.url).origin;
   const origin = request.headers.get("Origin");
-  if ((origin && origin !== expected) || request.headers.get("Sec-Fetch-Site") === "cross-site") {
+  const publicUrl = origin && origin === publicOrigin && URL.canParse(origin) ? new URL(origin) : null;
+  const matchesPublicOrigin = publicUrl?.protocol === "https:" && publicUrl.origin === origin;
+  if ((origin && origin !== expected && !matchesPublicOrigin) || request.headers.get("Sec-Fetch-Site") === "cross-site") {
     throw new HttpError(403, "请在管理页所在站点操作");
   }
 }

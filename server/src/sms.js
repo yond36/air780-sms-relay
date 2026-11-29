@@ -17,6 +17,10 @@ function numberOption(value, fallback, min, max) {
   return Number.isInteger(number) && number >= min && number <= max ? number : fallback;
 }
 
+export function smsCommandTtlSeconds(env) {
+  return numberOption(env.SMS_COMMAND_TTL_SECONDS, 600, 60, 3600);
+}
+
 export const smsRetentionDays = (env) => {
   const days = fallbackSmsDays(env.SMS_RETENTION_DAYS);
   return days === 0 ? null : days;
@@ -32,13 +36,13 @@ function smsId(value) {
   return value;
 }
 
-function phoneNumber(value) {
+export function phoneNumber(value) {
   const phone = text(value, "收件号码", { required: true, max: 21 });
   if (!/^\+?\d{3,20}$/.test(phone)) throw new HttpError(400, "收件号码须为 3–20 位数字，可保留开头的国际区号 +");
   return phone;
 }
 
-function smsContent(value) {
+export function smsContent(value) {
   const content = text(value, "短信正文", { required: true, max: 500, trim: false });
   if (!content.trim()) throw new HttpError(400, "请填写短信正文");
   if (/[\uD800-\uDFFF]/.test(content)) throw new HttpError(400, "当前设备固件仅支持 BMP 字符，短信不能包含 emoji 等非 BMP 字符");
@@ -262,7 +266,7 @@ export async function getSms(env, id) {
   return itemFromRow(row);
 }
 
-export async function queueSms(env, input, replyId) {
+export async function queueSms(env, input, replyId, { scheduledJob } = {}) {
   object(input);
   if (typeof input.request_id !== "string" || !uuid.test(input.request_id)) throw new HttpError(400, "请求标识须为 UUID");
   const requestId = input.request_id.toLowerCase();
@@ -305,8 +309,11 @@ export async function queueSms(env, input, replyId) {
   const commandId = crypto.randomUUID();
   const messageId = crypto.randomUUID();
   const estimate = estimateSmsSegments(content);
-  const expiresAt = now + numberOption(env.SMS_COMMAND_TTL_SECONDS, 600, 60, 3600);
+  const expiresAt = now + smsCommandTtlSeconds(env);
   const wireDigest = await commandDigest(to, content);
+  // A save or deletion that wins before this transaction invalidates the scheduler's snapshot.
+  const matchingJob = "SELECT 1 FROM relay_records WHERE key = ? AND value = ?";
+  const jobParams = scheduledJob ? [keys.job(scheduledJob.id), JSON.stringify(scheduledJob)] : [];
   const statements = maintenance(session, now, deviceId);
   const selectIndex = statements.length + 2;
   const results = await session.batch([
@@ -325,10 +332,11 @@ export async function queueSms(env, input, replyId) {
         AND (SELECT COUNT(*) FROM sms_commands WHERE device_id = d.id AND created_at >= ?) < ?
         AND (SELECT COUNT(*) FROM sms_commands WHERE device_id = d.id AND created_at >= ?) < ?
         AND (? IS NULL OR EXISTS (SELECT 1 FROM sms_messages WHERE id = ? AND direction = 'incoming' AND (expires_at IS NULL OR expires_at > ?)))
+        ${scheduledJob ? `AND EXISTS (${matchingJob})` : ""}
       ON CONFLICT(request_id) DO NOTHING
     `).bind(commandId, requestId, fingerprint, messageId, to, content, wireDigest, reply, estimate.encoding, estimate.segments,
       iso, expiresAt, now, smsRetentionDays(env), deviceId, registry.token_hash, registry.credential_version, minuteStart, minuteLimit,
-      hourStart, hourLimit, reply, reply, now),
+      hourStart, hourLimit, reply, reply, now, ...jobParams),
     session.prepare(`
       INSERT INTO sms_messages (id, device_id, device_name, event_id, command_id, direction,
         peer, content, occurred_at, received_at, sim_slot, sms_time, send_status, reply_to, expires_at, retention_revision)
@@ -347,19 +355,22 @@ export async function queueSms(env, input, replyId) {
       FROM sms_commands WHERE device_id = ?
     `).bind(minuteStart, hourStart, deviceId),
     session.prepare("SELECT id FROM sms_messages WHERE id = ? AND direction = 'incoming' AND (expires_at IS NULL OR expires_at > ?)").bind(reply, now),
+    ...(scheduledJob ? [session.prepare(matchingJob).bind(...jobParams)] : []),
   ]);
-  const command = results[selectIndex].results[0];
+  const [commandResult, messageResult, deviceResult, countsResult, replyResult, jobResult] = results.slice(selectIndex);
+  const command = commandResult.results[0];
   if (command) {
     if (command.request_fingerprint !== fingerprint) throw new HttpError(409, "该请求标识已用于不同的短信内容");
-    return queueResponse(command, results[selectIndex + 1].results[0], now);
+    return queueResponse(command, messageResult.results[0], now);
   }
-  const current = results[selectIndex + 2].results[0];
+  if (jobResult && !jobResult.results.length) return null;
+  const current = deviceResult.results[0];
   if (!current || current.deleted === 1) throw new HttpError(404, "设备不存在或已删除");
   if (current.enabled !== 1) throw new HttpError(403, "设备已停用，不能发送短信");
   if (!current.token_hash) throw new HttpError(409, "设备凭据尚未绑定，不能发送短信");
   if (current.token_hash !== registry.token_hash || current.credential_version !== registry.credential_version) throw new HttpError(409, "设备凭据已变更，请重新确认发送");
-  if (reply && !results[selectIndex + 4].results.length) throw new HttpError(404, "原短信不存在或已过保留期");
-  const counts = results[selectIndex + 3].results[0];
+  if (reply && !replyResult.results.length) throw new HttpError(404, "原短信不存在或已过保留期");
+  const counts = countsResult.results[0];
   if (counts.active >= ACTIVE_LIMIT) throw new HttpError(429, "该设备已有 16 条在途短信，请等待结果");
   throw new HttpError(429, "短信发送过于频繁，请稍后重试");
 }
@@ -405,14 +416,31 @@ export async function activateSmsSession(env, deviceId, hash, sessionId) {
   return { session_id: activated.command_session, credential_version: activated.credential_version, retired: Number(results[1].meta?.changes || 0) };
 }
 
-export async function nextSmsCommand(env, deviceId, hash, sessionId) {
+const dispatchableQueueSql = `device_id = ? AND status = 'queued' AND expires_at > ? AND purged_at IS NULL
+  AND credential_hash = ? AND credential_version = ?`;
+
+export async function hasDispatchableSms(env, deviceId, hash, sessionId, credentialVersion, nowMs) {
+  const now = Math.floor(nowMs / 1000);
+  const owner = sessionOwnership(deviceId, hash, credentialVersion, sessionId);
+  const command = await d1Session(env).prepare(`
+    SELECT 1 FROM sms_commands WHERE ${dispatchableQueueSql} AND ${owner.sql}
+      AND NOT EXISTS (SELECT 1 FROM sms_commands WHERE device_id = ? AND status = 'dispatched' AND expires_at > ?)
+    LIMIT 1
+  `).bind(deviceId, now, hash, credentialVersion, ...owner.params, deviceId, now).first();
+  return Boolean(command);
+}
+
+export async function nextSmsCommand(env, deviceId, hash, sessionId, credentialVersion) {
   deviceIdentifier(deviceId);
-  // No three-argument fallback: an authenticated credential alone is not an owner.
   if (typeof hash !== "string" || !hash || hash.length > 128 || typeof sessionId !== "string" || !sessionIdPattern.test(sessionId)) return null;
   const session = d1Session(env);
-  const registry = await session.prepare("SELECT * FROM device_registry WHERE id = ?").bind(deviceId).first();
-  if (!registry || registry.enabled !== 1 || registry.deleted === 1 || registry.token_hash !== hash || registry.command_session !== sessionId) return null;
-  const owner = sessionOwnership(deviceId, hash, registry.credential_version, sessionId);
+  if (credentialVersion === undefined) {
+    const registry = await session.prepare("SELECT * FROM device_registry WHERE id = ?").bind(deviceId).first();
+    if (!registry || registry.enabled !== 1 || registry.deleted === 1 || registry.token_hash !== hash || registry.command_session !== sessionId) return null;
+    credentialVersion = registry.credential_version;
+  }
+  if (!Number.isSafeInteger(credentialVersion) || credentialVersion < 0) return null;
+  const owner = sessionOwnership(deviceId, hash, credentialVersion, sessionId);
   const nowMs = Date.now();
   const now = Math.floor(nowMs / 1000);
   const iso = new Date(nowMs).toISOString();
@@ -420,28 +448,25 @@ export async function nextSmsCommand(env, deviceId, hash, sessionId) {
     ...maintenance(session, now, deviceId, MAINTENANCE_LIMIT, { owner }),
     session.prepare(`
       UPDATE sms_commands SET status = 'dispatched', dispatched_at = ?, dispatch_session = ?
-      WHERE id = (SELECT c.id FROM sms_commands c JOIN device_registry d ON d.id = c.device_id
-        WHERE c.device_id = ? AND c.status = 'queued' AND c.expires_at > ? AND c.purged_at IS NULL
-          AND d.enabled = 1 AND d.deleted = 0 AND d.token_hash = ? AND d.credential_version = ? AND d.command_session = ?
-          AND c.credential_hash = d.token_hash AND c.credential_version = d.credential_version
-        ORDER BY c.created_at, c.id LIMIT 1)
+      WHERE id = (SELECT id FROM sms_commands WHERE ${dispatchableQueueSql} ORDER BY created_at, id LIMIT 1)
         AND NOT EXISTS (SELECT 1 FROM sms_commands WHERE device_id = ? AND status = 'dispatched')
         AND ${owner.sql}
-    `).bind(iso, sessionId, deviceId, now, hash, registry.credential_version, sessionId, deviceId, ...owner.params),
-    syncMessages(session, deviceId, MAINTENANCE_LIMIT, { owner }),
+      RETURNING id, device_id, peer, content, expires_at, command_digest, dispatch_session
+    `).bind(iso, sessionId, deviceId, now, hash, credentialVersion, deviceId, ...owner.params),
     session.prepare(`
-      SELECT c.* FROM sms_commands c JOIN device_registry d ON d.id = c.device_id
-      WHERE c.device_id = ? AND c.status = 'dispatched' AND c.expires_at > ? AND c.purged_at IS NULL
-        AND d.enabled = 1 AND d.deleted = 0 AND d.token_hash = ? AND d.credential_version = ? AND d.command_session = ?
-        AND c.credential_hash = d.token_hash AND c.credential_version = d.credential_version AND c.dispatch_session = ?
-      ORDER BY c.created_at, c.id LIMIT 1
-    `).bind(deviceId, now, hash, registry.credential_version, sessionId, sessionId),
+      UPDATE sms_messages SET send_status = 'dispatched'
+      WHERE send_status IS NOT 'dispatched' AND command_id = (SELECT id FROM sms_commands
+        WHERE device_id = ? AND status = 'dispatched' AND dispatch_session = ?
+          AND credential_hash = ? AND credential_version = ? AND purged_at IS NULL)
+        AND ${owner.sql}
+    `).bind(deviceId, sessionId, hash, credentialVersion, ...owner.params),
   ]);
-  const command = results.at(-1).results[0];
+  // Only this transaction's queued-to-dispatched transition authorizes a send.
+  const command = results.at(-2).results[0];
   return command ? wireCommand(command) : null;
 }
 
-export async function recordSmsResult(env, deviceId, input) {
+export async function recordSmsResult(env, deviceId, input, { discardMissing = false } = {}) {
   deviceIdentifier(deviceId);
   object(input);
   if (typeof input.command_id !== "string" || !uuid.test(input.command_id)) throw new HttpError(400, "发送命令标识无效");
@@ -452,7 +477,7 @@ export async function recordSmsResult(env, deviceId, input) {
   const iso = new Date().toISOString();
   const id = input.command_id.toLowerCase();
   const results = await session.batch([
-    session.prepare("SELECT * FROM sms_commands WHERE id = ? AND device_id = ? AND (retention_expires_at IS NULL OR retention_expires_at > ?) AND purged_at IS NULL").bind(id, deviceId, now),
+    session.prepare("SELECT status FROM sms_commands WHERE id = ? AND device_id = ? AND (retention_expires_at IS NULL OR retention_expires_at > ?) AND purged_at IS NULL").bind(id, deviceId, now),
     session.prepare(`
       UPDATE sms_commands SET
         status = CASE WHEN status = 'submitted' OR ? = 'submitted' THEN 'submitted'
@@ -466,12 +491,17 @@ export async function recordSmsResult(env, deviceId, input) {
     `).bind(input.status, input.status, input.status, input.status, input.status, input.status, error,
       input.status, input.status, iso, iso, id, deviceId, now),
     session.prepare(`
-      UPDATE sms_messages SET send_status = (SELECT status FROM sms_commands WHERE id = ?)
-      WHERE command_id = ? AND device_id = ?
-    `).bind(id, id, deviceId),
+      UPDATE sms_messages AS m SET send_status = c.status FROM sms_commands c
+      WHERE m.command_id = c.id AND m.device_id = c.device_id AND c.id = ? AND c.device_id = ?
+        AND c.status IN ('submitted', 'failed', 'unknown') AND m.send_status IS NOT c.status
+        AND (c.retention_expires_at IS NULL OR c.retention_expires_at > ?) AND c.purged_at IS NULL
+    `).bind(id, deviceId, now),
   ]);
   const command = results[0].results[0];
-  if (!command) throw new HttpError(404, "发送命令不存在或已过保留期");
+  if (!command) {
+    if (discardMissing) return { ok: true, discarded: true };
+    throw new HttpError(404, "发送命令不存在或已过保留期");
+  }
   if (!["dispatched", "submitted", "failed", "unknown"].includes(command.status)) throw new HttpError(409, "该命令尚未下发或已取消、过期");
   return { ok: true };
 }

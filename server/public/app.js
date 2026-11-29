@@ -8,10 +8,11 @@ const pages = {
   rules: { title: '规则', create: '新建规则', empty: '暂无规则', help: '添加规则，为设备事件指定接收渠道。' },
   events: { title: '事件' },
   sms: { title: '短信', create: '新短信', empty: '暂无短信', help: '设备收到的短信和通过 SIM 发送的短信会显示在这里。' },
-  jobs: { title: '计划任务', create: '新建任务', empty: '暂无计划任务', help: '可定时推送消息、汇总设备状态或发送离线提醒。' },
+  jobs: { title: '计划任务', create: '新建任务', empty: '暂无计划任务', help: '可定时发短信、推送消息、汇总设备状态或发送离线提醒。' },
 };
 const resourceNames = { devices: '设备', channels: '渠道', templates: '模板', rules: '规则', jobs: '任务' };
-const jobKinds = { message: '定时推送', status: '设备状态汇总', offline: '设备离线提醒' };
+const jobKinds = { message: '定时推送', sms: '定时发短信', status: '设备状态汇总', offline: '设备离线提醒' };
+const offlineIntervalMode = 'offline_interval';
 const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 const statuses = {
   delivered: ['已送达', 'positive'],
@@ -404,7 +405,7 @@ function blankState(title, help) {
 
 function openView(focus = false) {
   const route = window.location.hash.slice(1);
-  const name = Object.hasOwn(pages, route) ? route : 'events';
+  const name = Object.hasOwn(pages, route) ? route : 'sms';
   if (state.view?.name === name) return;
   if (state.historyDialog) {
     disposeHistoryDialog();
@@ -438,11 +439,21 @@ function openView(focus = false) {
   view.pagination.append(view.more);
   if (name === 'devices') {
     list.append(element('p', 'list-banner field-note',
-      `将 ${window.location.origin} 填入设备的 SERVER_URL，设备首次接入时会自动登记并启用。`));
+      '新设备首次接入会进入待批准列表。请核对模组身份和设备本地日志中的配对码后再批准；批准前不会接收业务事件或短信命令。'));
   }
   list.append(view.banner, view.listBody, view.pagination);
   view.list = list;
-  if (name === 'events') buildEventWorkspace(view, surface);
+  if (name === 'devices') {
+    view.claimPanel = element('section', 'list-panel template-section');
+    view.claimPanel.setAttribute('aria-label', '待批准设备认领');
+    view.claimPanel.append(element('header', 'template-section-heading', '待批准设备认领'),
+      element('p', 'field-note template-guidance', '请核对硬件标识，并将设备串口日志中的 8 位配对码与此处比对。审批前设备不会接入事件或接收短信命令。'),
+      element('div', 'list-banner field-note', '正在读取待审批认领…'));
+    view.claimRead = 0;
+    view.claimItems = [];
+    surface.append(view.claimPanel, list);
+    loadDeviceClaims(view);
+  } else if (name === 'events') buildEventWorkspace(view, surface);
   else if (name === 'sms') buildSmsWorkspace(view, surface);
   else if (name === 'templates') buildTemplateWorkspace(view, surface);
   else surface.append(list);
@@ -682,7 +693,7 @@ const resourceColumns = {
   channels: ['渠道', '类型', '启用状态', '操作'],
   templates: ['模板', '标题', '正文', '操作'],
   rules: ['规则', '优先级', '匹配条件', '接收渠道', '启用状态', '操作'],
-  jobs: ['任务', '类型', '执行时间', '接收渠道', '启用状态', '操作'],
+  jobs: ['任务', '类型', '执行时间', '发送目标', '启用状态', '操作'],
 };
 
 function resourceTable(view) {
@@ -698,9 +709,12 @@ function resourceTable(view) {
     const channels = `${item.channel_ids?.length ?? 0} 个渠道`;
     let cells;
     switch (view.name) {
-      case 'devices':
+      case 'devices': {
+        const phoneNumber = typeof item.status?.number === 'string' ? item.status.number.trim() : '';
+        if (phoneNumber) name.append(element('span', 'cell-subtitle id-text', `手机号 ${phoneNumber}`));
         cells = [name, enabled, deviceStatus(item), showTime(item.last_seen, '尚未上报'), actions];
         break;
+      }
       case 'channels':
         cells = [name, channelTypeLabel(item.type), enabled, actions];
         break;
@@ -714,9 +728,12 @@ function resourceTable(view) {
         break;
       }
       case 'jobs': {
+        const sms = item.kind === 'sms';
         const mode = item.template_mode || (item.template_id ? 'custom' : 'inline');
-        const kind = titledCell(labelFor(jobKinds, item.kind), labelFor({ event: '按事件使用默认模板', custom: '共用自定义模板', inline: '任务内格式' }, mode));
-        cells = [name, kind, scheduleSummary(item.schedule), channels, enabled, actions];
+        const template = sms ? '' : labelFor({ event: '按事件使用默认模板', custom: '共用自定义模板', inline: '任务内格式' }, mode);
+        const kind = titledCell(labelFor(jobKinds, item.kind), template);
+        const target = sms ? titledCell(item.device_name || item.device_id, item.to) : channels;
+        cells = [name, kind, scheduleSummary(item.schedule), target, enabled, actions];
         break;
       }
     }
@@ -743,6 +760,119 @@ function resourceActions(resource, item) {
   if (resource === 'channels') add('测试发送', 'test', () => testChannel(item));
   add('删除', 'delete', () => deleteResource(resource, item), true);
   return actions;
+}
+
+async function loadDeviceClaims(view) {
+  const read = ++view.claimRead;
+  const current = () => state.view === view && read === view.claimRead;
+  try {
+    const items = [];
+    const cursors = new Set();
+    let cursor;
+    do {
+      const query = new URLSearchParams({ limit: '100' });
+      if (cursor) query.set('cursor', cursor);
+      const page = await request(`/device-claims?${query}`);
+      if (!current()) return;
+      if (!Array.isArray(page?.items) || page.items.some((item) => !record(item) || typeof item.id !== 'string'
+          || !Number.isSafeInteger(item.generation) || typeof item.device_id !== 'string'
+          || !['imei', 'sn'].includes(item.identity_type) || typeof item.identity_value !== 'string'
+          || !/^\d{8}$/.test(item.pairing_code) || !['initial', 'restore', 'rebind'].includes(item.purpose)
+          || !['pending', 'rejected', 'expired', 'approved'].includes(item.state)
+          || typeof item.created_at !== 'string' || !Number.isSafeInteger(item.expires_at))) {
+        throw new Error('管理服务未返回有效的设备认领列表。');
+      }
+      items.push(...page.items);
+      cursor = page.cursor;
+      if (cursor && cursors.has(cursor)) throw new Error('待批准设备列表分页异常。');
+      if (cursor) cursors.add(cursor);
+    } while (cursor);
+    if (!current()) return;
+    view.claimItems = items.filter(({ state: status }) => status !== 'approved');
+    view.claimError = '';
+    renderDeviceClaims(view);
+  } catch (failure) {
+    if (!current()) return;
+    view.claimError = failure.message;
+    renderDeviceClaims(view);
+  }
+}
+
+function renderDeviceClaims(view) {
+  const panel = view.claimPanel;
+  const items = view.claimItems ?? [];
+  const message = view.claimError || (items.some(({ state: status }) => status === 'pending')
+    ? '待审批记录须核对设备现场显示的配对码；批准后才开放设备上报和短信命令。'
+    : '目前没有待处理的设备认领。');
+  const content = element('div', 'device-claims-content');
+  content.append(element('p', view.claimError ? 'inline-error' : 'field-note', message));
+  if (items.length) {
+    const list = element('div', 'device-claims-list');
+    for (const item of items) {
+      const card = element('article', 'device-claim');
+      const title = item.name || item.identity_value || item.device_id;
+      const status = item.state === 'pending' ? ['待审批', 'waiting']
+        : item.state === 'rejected' ? ['已拒绝', 'negative'] : ['已过期', ''];
+      const head = element('div', 'device-claim-head');
+      head.append(element('h3', '', `${item.identity_type.toUpperCase()} · ${item.identity_value}`), badge(...status));
+      card.append(head, facts([
+        ['设备 ID', element('span', 'id-text', item.device_id)],
+        ['配对码', element('strong', 'device-pairing-code', item.pairing_code)],
+        ['请求类型', item.purpose === 'initial' ? '新设备' : item.purpose === 'restore' ? '删除后重新认领' : '重新绑定'],
+        ['请求时间', showTime(item.created_at)],
+        ['有效至', showTime(item.expires_at * 1000)],
+      ]));
+      const actions = element('div', 'row-actions');
+      if (item.state === 'pending') {
+        const approve = button('核对配对码并批准', 'button--primary');
+        approve.addEventListener('click', () => openDeviceClaimDecision(view, item, 'approve'));
+        const reject = button('拒绝', 'button--quiet button--danger');
+        reject.addEventListener('click', () => openDeviceClaimDecision(view, item, 'reject'));
+        actions.append(approve, reject);
+      } else {
+        const reopen = button('允许重新申请', 'button--quiet');
+        reopen.addEventListener('click', () => openDeviceClaimDecision(view, item, 'reopen'));
+        actions.append(reopen);
+      }
+      card.append(actions);
+      list.append(card);
+    }
+    content.append(list);
+  }
+  const refresh = button('刷新待审批列表', 'button--quiet');
+  refresh.addEventListener('click', () => { view.claimError = ''; loadDeviceClaims(view); });
+  content.append(refresh);
+  panel.replaceChildren(element('header', 'template-section-heading', '待批准设备认领'),
+    element('p', 'field-note template-guidance', '请核对硬件标识，并将设备串口日志中的 8 位配对码与此处比对。审批前设备不会接入事件或接收短信命令。'), content);
+}
+
+function openDeviceClaimDecision(view, item, action) {
+  if (state.dialogBusy || !['approve', 'reject', 'reopen'].includes(action)) return;
+  const labels = { approve: '批准设备', reject: '拒绝认领', reopen: '重新开放认领' };
+  const edit = editor(labels[action], action === 'reject');
+  const description = action === 'approve'
+    ? '仅当设备铭牌身份与现场串口日志中的配对码完全一致时批准。服务端仅保存 token 摘要，管理页不显示或返回明文 token。'
+    : action === 'reject' ? '拒绝此候选凭据；不会启用设备，也不会删除设备历史。' : '创建新的 claim generation 并重新设置 24 小时审批期限。';
+  edit.fields.append(element('p', 'dialog-message form-wide', `${item.identity_type.toUpperCase()} ${item.identity_value} · ${item.device_id}\n${description}`));
+  const pairing = inputValue('', 'text');
+  pairing.required = true;
+  pairing.maxLength = 8;
+  pairing.inputMode = 'numeric';
+  pairing.autocomplete = 'off';
+  pairing.pattern = '[0-9]{8}';
+  edit.fields.append(field('输入设备显示的 8 位配对码', pairing, { wide: true }));
+  submitEditor(edit, () => {
+    if (!/^\d{8}$/.test(pairing.value) || pairing.value !== item.pairing_code) invalid('配对码不匹配；请重新核对现场设备。', pairing);
+    return { generation: item.generation, pairing_code: pairing.value };
+  }, (body) => request(`/device-claims/${encodeURIComponent(item.id)}/${action}`, { method: 'POST', body }), () => {
+    dismissDialog();
+    view.claimError = '';
+    notify(action === 'approve' ? '设备认领已批准；设备重连后才会启用。'
+      : action === 'reject' ? '已拒绝此设备认领。' : '已允许设备重新认领，请让设备重试连接。');
+    loadDeviceClaims(view);
+    if (action === 'approve') refreshResource('devices');
+  });
+  mountDialog(labels[action], edit.form);
 }
 
 function deviceIdentity(item) {
@@ -787,7 +917,9 @@ function deviceConnectionStatus(value) {
   const ready = commandReady(connection);
   labels.append(offline || ready === false ? badge('短信命令未就绪', 'waiting')
     : ready === true ? badge('短信命令就绪', 'positive') : badge('短信命令就绪未上报'));
-  content.append(labels, element('p', 'field-note', journalSlotSummary(connection)));
+  const version = typeof connection.client_version === 'string' && connection.client_version || '未上报';
+  content.append(labels, element('p', 'field-note', `客户端版本：${version}`),
+    element('p', 'field-note', journalSlotSummary(connection)));
   if (offline || ready === false) {
     content.append(element('p', 'field-note', '安全发送已禁用：设备当前不会执行短信发送命令；事件通道就绪不代表可以发送。'));
   }
@@ -825,6 +957,7 @@ function ruleConditions(item) {
 
 function scheduleSummary(schedule) {
   if (!schedule) return element('span', 'muted', '—');
+  if (schedule.mode === offlineIntervalMode) return element('div', 'time-text', '每 5 分钟检查');
   let time = schedule.at?.replace('T', ' ') ?? '—';
   if (schedule.mode === 'daily') time = `每天 ${schedule.time}`;
   if (schedule.mode === 'weekly') time = `${(schedule.weekdays ?? []).map((day) => weekdays[day]).join('、')} ${schedule.time}`;
@@ -879,8 +1012,10 @@ function syncDeviceStatusRefresh(view, delay = DEVICE_STATUS_REFRESH_MS) {
   if (view.deviceStatusTimer != null) return;
   view.deviceStatusTimer = setTimeout(() => {
     view.deviceStatusTimer = null;
-    if (state.view === view && !view.loading && !state.pageHidden && !document.hidden && !ui.dialog.open) loadList(view);
-    else syncDeviceStatusRefresh(view);
+    if (state.view === view && !view.loading && !state.pageHidden && !document.hidden && !ui.dialog.open) {
+      loadDeviceClaims(view);
+      loadList(view);
+    } else syncDeviceStatusRefresh(view);
   }, Math.max(0, delay));
 }
 
@@ -2452,36 +2587,57 @@ function ruleFields(edit, item, [devices, templates, channels]) {
   });
 }
 
-function scheduleFields(edit, schedule = {}) {
+function scheduleFields(edit, kind, schedule = {}) {
   const timing = group('执行时间');
   const grid = element('div', 'field-grid');
   const mode = selectValue([
     { value: 'once', label: '单次' }, { value: 'daily', label: '每日' }, { value: 'weekly', label: '每周' },
+    { value: offlineIntervalMode, label: '每 5 分钟检查' },
   ], schedule.mode || 'once');
+  const intervalOption = mode.querySelector(`option[value="${offlineIntervalMode}"]`);
+  let preferInterval = !schedule.mode || schedule.mode === offlineIntervalMode;
   const zone = inputValue(schedule.time_zone || 'Asia/Shanghai');
-  zone.required = true;
   zone.maxLength = 64;
+  const zoneField = field('时区', zone, { note: '例如 Asia/Shanghai' });
   const datetime = inputValue(schedule.at, 'datetime-local');
   const time = inputValue(schedule.time, 'time');
   const atField = field('日期和时间', datetime, { wide: true });
   const timeField = field('执行时刻', time, { wide: true });
   const days = multiChoice('执行日期', weekdays.map((label, value) => ({ value, label })), schedule.weekdays);
-  grid.append(field('重复方式', mode), field('时区', zone, { note: '例如 Asia/Shanghai' }), atField, timeField, days.set);
+  grid.append(field('重复方式', mode), zoneField, atField, timeField, days.set);
   timing.append(grid);
   edit.fields.append(timing);
   const syncMode = () => {
+    const interval = mode.value === offlineIntervalMode;
     const once = mode.value === 'once';
+    const usesTime = !once && !interval;
+    zoneField.hidden = interval;
+    zone.disabled = interval;
+    zone.required = !interval;
     atField.hidden = !once;
     datetime.disabled = !once;
     datetime.required = once;
-    timeField.hidden = once;
-    time.disabled = once;
-    time.required = !once;
+    timeField.hidden = !usesTime;
+    time.disabled = !usesTime;
+    time.required = usesTime;
     days.set.hidden = mode.value !== 'weekly';
   };
-  mode.addEventListener('change', syncMode);
-  syncMode();
+  const syncKind = () => {
+    const offline = kind.value === 'offline';
+    intervalOption.hidden = !offline;
+    intervalOption.disabled = !offline;
+    if (offline && preferInterval) mode.value = offlineIntervalMode;
+    if (!offline && mode.value === offlineIntervalMode) mode.value = 'once';
+    syncMode();
+  };
+  mode.addEventListener('change', () => {
+    preferInterval = mode.value === offlineIntervalMode;
+    syncMode();
+  });
+  kind.addEventListener('change', syncKind);
+  syncKind();
   return () => {
+    if (mode.value === offlineIntervalMode) return { mode: offlineIntervalMode };
     const time_zone = zone.value.trim();
     if (!time_zone) invalid('请填写时区。', zone);
     try {
@@ -2503,21 +2659,37 @@ function jobFields(edit, item, [devices, templates, channels]) {
   const standard = standardFields(edit, item);
   const kind = selectValue(Object.entries(jobKinds).map(([value, label]) => ({ value, label })), item?.kind || 'message');
   edit.fields.append(field('任务类型', kind, { wide: true }));
-  const schedule = scheduleFields(edit, item?.schedule);
+  const schedule = scheduleFields(edit, kind, item?.schedule);
+  const notificationFields = element('fieldset', 'job-fields field-grid form-wide');
+  const smsFields = element('fieldset', 'job-fields field-grid form-wide');
+  edit.fields.append(notificationFields, smsFields);
+
+  const enabledDevices = devices.filter((choice) => choice.enabled);
+  const { device, to } = smsRecipientControls(smsFields, enabledDevices, item);
+  const content = smsBodyControl(smsFields, item?.content);
+  smsFields.append(element('p', 'sms-charge-note form-wide', '启用后每 5 分钟检查是否到点。入队后的状态可在短信发件箱查看，短信资费按设备 SIM 的运营商套餐计费。'));
+
   const selectedDevices = multiChoice('设备', devices, item?.device_ids, { note: '留空时使用所有已启用设备。', empty: '暂无已注册设备。' });
-  const minutes = inputValue(item?.offline_minutes ?? 780, 'number');
+  const minutes = inputValue(item?.offline_minutes ?? 5, 'number');
   minutes.min = '1';
   minutes.max = '43200';
   minutes.step = '1';
-  const threshold = field('离线阈值（分钟）', minutes, { wide: true });
-  edit.fields.append(selectedDevices.set, threshold);
-  const { template, mode, channelIds } = routeControls(edit, item, templates, channels, { job: true });
-  const { title, body, titleField, bodyField } = messageControls(edit, item?.title, item?.body);
+  const threshold = field('离线阈值（分钟）', minutes, {
+    wide: true, note: '每 5 分钟检查从 WSS 确认离线起计时。按时执行的提醒使用最后上报时间。',
+  });
+  notificationFields.append(selectedDevices.set, threshold);
+  const noticeEditor = { fields: notificationFields };
+  const notice = item?.kind === 'sms' ? null : item;
+  const { template, mode, channelIds } = routeControls(noticeEditor, notice, templates, channels, { job: true });
+  const { title, body, titleField, bodyField } = messageControls(noticeEditor, notice?.title, notice?.body);
   const contentNote = element('p', 'field-note', '事件默认模板中的 {{CONTENT}} 会插入这里的内容；其中的时间、任务名称等变量会先解析。');
   bodyField.append(contentNote);
   const variables = variableControls(title, body);
-  if (variables) edit.fields.append(variables);
+  if (variables) notificationFields.append(variables);
   function syncKind() {
+    const sms = kind.value === 'sms';
+    smsFields.hidden = smsFields.disabled = !sms;
+    notificationFields.hidden = notificationFields.disabled = sms;
     const message = kind.value === 'message';
     const offline = kind.value === 'offline';
     const shared = mode.value === 'custom';
@@ -2541,17 +2713,22 @@ function jobFields(edit, item, [devices, templates, channels]) {
   kind.addEventListener('change', syncKind);
   mode.addEventListener('change', syncKind);
   syncKind();
-  return () => ({
-    ...standard(), kind: kind.value, schedule: schedule(), device_ids: kind.value === 'message' ? [] : selectedDevices.values(),
-    offline_minutes: kind.value === 'offline' ? Number(minutes.value) : item?.offline_minutes,
-    template_mode: mode.value, template_id: mode.value === 'custom' ? template.value : '',
-    channel_ids: channelIds(), title: title.value, body: body.value,
-  });
+  return () => {
+    const task = { ...standard(), kind: kind.value, schedule: schedule() };
+    if (task.kind === 'sms') {
+      return { ...task, ...readSmsRecipient(enabledDevices, device, to, task.enabled), content: readSmsBody(content) };
+    }
+    return {
+      ...task, device_ids: task.kind === 'message' ? [] : selectedDevices.values(),
+      offline_minutes: task.kind === 'offline' ? Number(minutes.value) : item?.offline_minutes,
+      template_mode: mode.value, template_id: mode.value === 'custom' ? template.value : '',
+      channel_ids: channelIds(), title: title.value, body: body.value,
+    };
+  };
 }
 
 function estimateSms(content) {
   const characters = Array.from(content).length;
-  const unsupported = /[\uD800-\uDFFF]/.test(content);
   const basic = '@$\n\r_ !"#%&\'()*+,-./0123456789:;<=>?ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
   const extended = '^{}\\[~]|\f';
   let units = 0;
@@ -2565,7 +2742,68 @@ function estimateSms(content) {
   const single = gsm ? 160 : 70;
   const multiple = gsm ? 153 : 67;
   const segments = units === 0 ? 0 : units <= single ? 1 : Math.ceil(units / multiple);
-  return { characters, unsupported, segments, gsm };
+  return { characters, segments, gsm };
+}
+
+function smsRecipientControls(fields, devices, values) {
+  const device = selectValue(devices, values?.device_id, '选择已启用设备');
+  device.required = true;
+  const to = inputValue(values?.to, 'tel');
+  to.required = true;
+  to.maxLength = 21;
+  to.pattern = '\\+?[0-9]{3,20}';
+  to.inputMode = 'tel';
+  to.autocomplete = 'off';
+  fields.append(field('发送设备', device, { note: '离线时会在发送请求到期前等待设备重连。', wide: true }),
+    field('收件号码', to, { note: '3–20 位数字，可用 + 开头。', wide: true }));
+  return { device, to };
+}
+
+function readSmsRecipient(devices, device, to, enabled = true) {
+  if (!device.value || (enabled && !devices.some((option) => String(option.value) === device.value))) {
+    invalid('请选择已启用设备。', device);
+  }
+  if (!numericSmsPeer(to.value)) invalid('收件号码须为 3–20 位数字，可用 + 开头。', to);
+  return { device_id: device.value, to: to.value.trim() };
+}
+
+function smsBodyError(value) {
+  if (/[\uD800-\uDFFF]/.test(value)) return '正文含非 BMP 字符（如部分表情）。';
+  if (value.length > 500) return '正文不能超过 500 个 BMP 字符。';
+  if (value.includes('\0')) return '短信正文不能包含空字符。';
+  return '';
+}
+
+function smsBodyControl(fields, value) {
+  const content = textarea(value, 6);
+  content.required = true;
+  content.maxLength = 500;
+  const bodyField = field('短信正文', content, { note: '最多 500 个 BMP 字符，不支持非 BMP 字符（如部分表情）。', wide: true });
+  const count = element('p', 'field-note sms-character-count');
+  count.id = `${content.id}-count`;
+  count.role = 'status';
+  content.setAttribute('aria-describedby', `${content.getAttribute('aria-describedby')} ${count.id}`);
+  bodyField.append(count, element('p', 'field-note', '分段仅为估算：汉字及混合正文为单段 70、长短信每段 67 字符；GSM 英文为 160 / 153 单位，扩展符号可能占两单位。实际分段与费用以设备和运营商为准。'));
+  const updateEstimate = () => {
+    const { characters, segments, gsm } = estimateSms(content.value);
+    const error = smsBodyError(content.value);
+    content.setCustomValidity(error);
+    content.setAttribute('aria-invalid', String(Boolean(error)));
+    count.classList.toggle('is-invalid', Boolean(error));
+    count.textContent = error ? `${characters} / 500 字符。${error}`
+      : `${characters} / 500 字符，估计 ${segments} 段（${gsm ? 'GSM 英文' : 'Unicode'}）。`;
+  };
+  content.addEventListener('input', updateEstimate);
+  updateEstimate();
+  fields.append(bodyField);
+  return content;
+}
+
+function readSmsBody(content) {
+  const error = smsBodyError(content.value);
+  if (error) invalid(error, content);
+  if (!content.value.trim()) invalid('请填写短信正文。', content);
+  return content.value;
 }
 
 async function openSmsComposer(replyTo = null) {
@@ -2624,47 +2862,21 @@ function buildSmsComposer(devices, source, requestId) {
     target.classList.add('form-wide', 'sms-reply-target');
     edit.fields.append(target, element('p', 'field-note form-wide', '回复固定使用原设备和原号码，由服务器确定，不能改为其他设备或号码。'));
   } else {
-    device = selectValue(devices, '', '选择已启用设备');
-    device.required = true;
-    to = inputValue('', 'tel');
-    to.required = true;
-    to.maxLength = 21;
-    to.pattern = '\\+?[0-9]{1,20}';
-    to.inputMode = 'tel';
-    to.autocomplete = 'off';
-    edit.fields.append(field('发送设备', device, { note: '仅列出已启用设备。离线时会等待设备处理，发送请求可能到期。', wide: true }),
-      field('收件号码', to, { note: '仅数字号码，可用 + 开头（如 +8613800000000）。', wide: true }));
+    ({ device, to } = smsRecipientControls(edit.fields, devices));
   }
-  const content = textarea('', 6);
-  content.required = true;
-  content.maxLength = 500;
-  const bodyField = field('短信正文', content, { note: '最多 500 个 BMP 字符，不支持非 BMP 字符（如部分表情）。', wide: true });
-  const count = element('p', 'field-note sms-character-count');
-  count.id = `${content.id}-count`;
-  count.role = 'status';
-  content.setAttribute('aria-describedby', `${content.getAttribute('aria-describedby')} ${count.id}`);
-  bodyField.append(count, element('p', 'field-note', '分段仅为估算：汉字及混合正文为单段 70、长短信每段 67 字符；GSM 英文为 160 / 153 单位，扩展符号可能占两单位。实际分段与费用以设备和运营商为准。'));
+  const content = smsBodyControl(edit.fields);
   const charge = element('p', 'sms-charge-note form-wide', '发送会使用设备的 SIM，产生的短信资费由运营商按套餐计费；长短信可能按多段计费。发送状态“已提交”不代表收件人已收到。');
   const confirmation = checkbox('我已确认设备、号码、正文与短信资费。', false);
   confirmation.node.required = true;
   confirmation.label.classList.add('form-wide', 'sms-charge-confirm');
   const retryNote = element('p', 'field-note form-wide sms-request-note');
   retryNote.hidden = true;
-  edit.fields.append(bodyField, charge, confirmation.label, retryNote);
+  edit.fields.append(charge, confirmation.label, retryNote);
   let fixedBody = null;
   let attempted = false;
   const controls = [device, to, content, confirmation.node].filter(Boolean);
   const sync = () => {
-    const estimate = estimateSms(content.value);
-    const invalidContent = estimate.unsupported || content.value.length > 500;
-    const message = estimate.unsupported ? '正文含非 BMP 字符（如部分表情），请删除后再发送。'
-      : content.value.length > 500 ? '正文不能超过 500 个 BMP 字符。' : '';
-    content.setCustomValidity(message);
-    content.setAttribute('aria-invalid', String(invalidContent));
-    count.classList.toggle('is-invalid', invalidContent);
-    count.textContent = message ? `${estimate.characters} / 500 字符。${message}`
-      : `${estimate.characters} / 500 字符，估计 ${estimate.segments} 段（${estimate.gsm ? 'GSM 英文' : 'Unicode'}）。`;
-    edit.save.disabled = state.dialogBusy || invalidContent || !content.value.trim() || !confirmation.node.checked;
+    edit.save.disabled = state.dialogBusy || !content.validity.valid || !content.value.trim() || !confirmation.node.checked;
   };
   content.addEventListener('input', sync);
   confirmation.node.addEventListener('change', sync);
@@ -2680,16 +2892,9 @@ function buildSmsComposer(devices, source, requestId) {
     let errorControl;
     try {
       if (!confirmation.node.checked) invalid('请先确认发送设备、号码、正文与短信资费。', confirmation.node);
-      const estimate = estimateSms(content.value);
-      if (estimate.unsupported) invalid('正文含非 BMP 字符（如部分表情），请删除后再发送。', content);
-      if (content.value.length > 500) invalid('正文不能超过 500 个 BMP 字符。', content);
-      if (!content.value.trim()) invalid('请填写短信正文。', content);
-      if (!source) {
-        if (!devices.some((option) => String(option.value) === device.value)) invalid('请选择已启用设备。', device);
-        if (!numericSmsPeer(to.value)) invalid('收件号码只能包含数字，并可用 + 开头。', to);
-      }
-      body = fixedBody || (source ? { request_id: requestId, content: content.value }
-        : { request_id: requestId, device_id: device.value, to: to.value.trim(), content: content.value });
+      const draft = { request_id: requestId, content: readSmsBody(content) };
+      if (!source) Object.assign(draft, readSmsRecipient(devices, device, to));
+      body = fixedBody || draft;
       attempted = true;
       setDialogBusy(true);
       for (const control of controls) control.disabled = true;

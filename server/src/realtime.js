@@ -4,7 +4,7 @@ import { enrollIdentity } from "./enrollment.js";
 import { acceptIncoming } from "./ingest.js";
 import { updateDeviceStatus } from "./events.js";
 import { deviceBearer, matchesDigest, newToken } from "./security.js";
-import { activateSmsSession, nextSmsCommand, recordSmsResult } from "./sms.js";
+import { activateSmsSession, hasDispatchableSms, nextSmsCommand, recordSmsResult, smsCommandTtlSeconds } from "./sms.js";
 import { deviceIdentifier, getJson, HttpError, isRecord, jsonResponse, keys, putJson } from "./store.js";
 
 export const PROTOCOL_VERSION = 2;
@@ -134,6 +134,7 @@ function connectionStatus(state, env, socket, metadata, connected) {
       event_ready: connected && latest.event_ready,
       command_ready: connected && latest.command_ready,
       heartbeat_seconds: latest.heartbeat_seconds,
+      client_version: latest.client_version,
       connected_at: latest.connected_at,
       journal: { usable_slots: latest.usable_slots, quarantined_slots: latest.quarantined_slots },
       usable_slots: latest.usable_slots,
@@ -149,10 +150,13 @@ function connectionStatus(state, env, socket, metadata, connected) {
   });
 }
 
-async function schedulePresenceAlarm(state) {
-  if (typeof state.storage?.setAlarm === "function") {
-    await state.storage.setAlarm(Date.now() + PRESENCE_ALARM_INTERVAL_MS);
-  }
+async function schedulePresenceAlarm(state, env) {
+  const storage = state.storage;
+  if (typeof storage?.setAlarm !== "function") return;
+  if (typeof storage.getAlarm === "function" && (await storage.getAlarm()) != null) return;
+  // Give short-lived SMS commands a recovery tick before their execution TTL.
+  const interval = Math.min(PRESENCE_ALARM_INTERVAL_MS, smsCommandTtlSeconds(env) * 500);
+  await storage.setAlarm(Date.now() + interval);
 }
 
 function autoResponseAt(state, socket) {
@@ -185,11 +189,6 @@ async function refreshConnectionPresenceLocked(state, env, deviceId, now) {
   const latest = await getJson(dataStore(env), keys.latest(deviceId));
   const connection = latest?.connection;
   if (connection?.state !== "online" || !connection.session_id) return connection ?? null;
-  if (typeof state.storage?.put === "function" && await state.storage.get("presence-device-id") !== deviceId) {
-    await state.storage.put("presence-device-id", deviceId);
-  }
-  await schedulePresenceAlarm(state);
-
   const socket = peers(state).find((candidate) => {
     const current = attachment(candidate);
     return current && current.device_id === deviceId && current.session_id === connection.session_id
@@ -219,18 +218,39 @@ async function refreshConnectionPresenceLocked(state, env, deviceId, now) {
 
 export async function refreshConnectionPresence(state, env, deviceId, now = Date.now()) {
   deviceIdentifier(deviceId);
-  return statusUpdate(state, () => refreshConnectionPresenceLocked(state, env, deviceId, now));
+  return statusUpdate(state, async () => {
+    const connection = await refreshConnectionPresenceLocked(state, env, deviceId, now);
+    if (connection?.state === "online") await schedulePresenceAlarm(state, env);
+    return connection;
+  });
 }
 
 export async function runPresenceAlarm(state, env, now = Date.now()) {
-  const deviceId = await state.storage.get("presence-device-id")
-    || peers(state).map((socket) => attachment(socket)?.device_id).find(Boolean);
-  if (typeof deviceId === "string") await refreshConnectionPresence(state, env, deviceId, now);
-  const active = peers(state).some((socket) => {
-    const metadata = attachment(socket);
-    return metadata && !metadata.superseded && currentSocket(state, socket, metadata);
-  });
-  if (active) await schedulePresenceAlarm(state);
+  try {
+    const savedId = await state.storage.get("presence-device-id");
+    const deviceId = savedId || peers(state).map((socket) => attachment(socket)?.device_id).find(Boolean);
+    if (typeof deviceId === "string") {
+      if (savedId == null) await state.storage.put("presence-device-id", deviceId);
+      await statusUpdate(state, () => refreshConnectionPresenceLocked(state, env, deviceId, now));
+
+      // Check the current socket even if its presentation projection is missing.
+      const readySocket = peers(state).find((socket) => {
+        const metadata = attachment(socket);
+        return metadata?.device_id === deviceId && metadata.command_ready && currentSocket(state, socket, metadata);
+      });
+      if (readySocket) {
+        const { hash, session_id, credential_version } = attachment(readySocket);
+        if (await hasDispatchableSms(env, deviceId, hash, session_id, credential_version, now)) {
+          await pushQueuedCommand(state, env, deviceId);
+        }
+      }
+    }
+  } catch (error) {
+    await schedulePresenceAlarm(state, env).catch(() => {});
+    throw error;
+  }
+  const active = peers(state).some((socket) => currentSocket(state, socket, attachment(socket)));
+  if (active) await schedulePresenceAlarm(state, env);
   else if (typeof state.storage?.deleteAlarm === "function") await state.storage.deleteAlarm();
 }
 
@@ -269,7 +289,7 @@ export async function openDeviceSocket(state, env, request) {
   try {
     await state.storage.put("presence-device-id", deviceId).catch(() => {});
     await connectionStatus(state, env, server, metadata, true).catch(() => {});
-    await schedulePresenceAlarm(state).catch(() => {});
+    await schedulePresenceAlarm(state, env).catch(() => {});
     await authenticatedSocket(state, env, server, metadata);
     send(server, {
       type: "hello", protocol_version: PROTOCOL_VERSION, device_id: deviceId,
@@ -297,6 +317,11 @@ export async function connectDevice(request, env) {
     identity_value: request.headers.get("X-Relay-Identity-Value"),
   }, { token, deviceId: url.searchParams.has("device_id") ? url.searchParams.get("device_id") : undefined });
   if (result.response) return result.response;
+  // A pending/denied claim never reaches the DO, creates an SMS session or
+  // receives hello. The DO independently rechecks the approved D1 credential.
+  if (!result.record || result.record.deleted || !result.record.device.enabled || !matchesDigest(result.hash, result.record.hash)) {
+    throw new HttpError(403, "设备尚未获准连接");
+  }
   return env.DEVICE_SESSION.get(env.DEVICE_SESSION.idFromName(result.id)).fetch("https://session.internal/ws", {
     method: "GET",
     headers: { Upgrade: "websocket", "X-Relay-Device": result.id, "X-Relay-Credential": result.hash },
@@ -311,16 +336,16 @@ export async function pushQueuedCommand(state, env, deviceId) {
     try {
       const before = await authenticatedSocket(state, env, socket, metadata);
       if (!before.metadata.command_ready) return { ok: true, connected: true };
-      const command = await nextSmsCommand(env, deviceId, metadata.hash, metadata.session_id);
-      // Both the attachment and D1 hash/version/session are checked after every
-      // awaited claim, so replacement/rebind races cannot send on an old socket.
+      const command = await nextSmsCommand(env, deviceId, metadata.hash, metadata.session_id, before.metadata.credential_version);
+      if (!command) return { ok: true, connected: true };
+      // A fresh claim still needs the current attachment and D1 owner before send.
       const after = await authenticatedSocket(state, env, socket, metadata);
-      if (!after.metadata.command_ready) return { ok: true, connected: true };
-      if (command) {
-        if (command.session_id !== metadata.session_id) throw new HttpError(503, "发送命令与连接会话不匹配");
-        assertCurrentSocket(state, socket, metadata);
-        send(socket, { type: "command", command });
+      if (!after.metadata.command_ready || command.expires_at <= Math.floor(Date.now() / 1000)) {
+        return { ok: true, connected: true };
       }
+      if (command.session_id !== metadata.session_id) throw new HttpError(503, "发送命令与连接会话不匹配");
+      assertCurrentSocket(state, socket, metadata);
+      send(socket, { type: "command", command });
       return { ok: true, connected: true };
     } catch (error) {
       if (error instanceof SupersededSocketError || error instanceof HttpError && [401, 403].includes(error.status)) {
@@ -409,12 +434,15 @@ function readyAnnouncement(input, metadata) {
     .every((value) => Number.isSafeInteger(value) && value >= 0)) {
     throw new HttpError(400, "命令日志须提供可用与隔离槽位数");
   }
+  const version = input.client_version;
   return {
     capabilities: [...new Set(input.capabilities)], event_ready: true,
     heartbeat_seconds: input.heartbeat_seconds ?? metadata.heartbeat_seconds ?? 60,
     ready: input.capabilities.includes("sms.send") && input.journal.usable_slots > 0,
     command_ready: input.capabilities.includes("sms.send") && input.journal.usable_slots > 0,
     usable_slots: input.journal.usable_slots, quarantined_slots: input.journal.quarantined_slots,
+    ...(typeof version === "string" && /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/.test(version)
+      ? { client_version: version } : {}),
   };
 }
 
@@ -429,6 +457,7 @@ export async function handleDeviceMessage(state, env, socket, message) {
   }
   let input;
   let metadata;
+  let acceptedEvent;
   try {
     if (typeof message !== "string" || utf8.encode(message).byteLength > MAX_MESSAGE_BYTES) throw new HttpError(413, "连接消息过长");
     try { input = JSON.parse(message); } catch { throw new HttpError(400, "连接消息须为有效 JSON"); }
@@ -447,21 +476,21 @@ export async function handleDeviceMessage(state, env, socket, message) {
     if (input.type === "event") {
       if (!isRecord(input.event)) throw new HttpError(400, "事件须为 JSON 对象");
       if (typeof input.recovered !== "boolean") throw new HttpError(400, "恢复标识须为布尔值");
-      const accepted = await acceptIncoming(env, input.event, device, { recovered: input.recovered });
+      acceptedEvent = await acceptIncoming(env, input.event, device, { recovered: input.recovered });
       await authenticatedSocket(state, env, socket, metadata);
-      send(socket, { type: "event_ack", ok: true, accepted: true, event_id: accepted.item.event_id });
-      const tasks = [statusUpdate(state, () => updateDeviceStatus(dataStore(env), accepted.item))];
-      if (accepted.dispatch) tasks.push(dispatchEvent(env, accepted.item));
-      state.waitUntil(Promise.allSettled(tasks));
+      send(socket, { type: "event_ack", ok: true, accepted: true, event_id: acceptedEvent.item.event_id });
       return;
     }
     if (input.type === "command_result") {
       // A known result can name a command from an older session. Authentication
       // belongs to this current socket, not the command's historical session_id.
-      await recordSmsResult(env, device.id, input);
+      const result = await recordSmsResult(env, device.id, input, { discardMissing: true });
       await authenticatedSocket(state, env, socket, metadata);
-      send(socket, { type: "command_result_ack", ok: true, accepted: true, command_id: input.command_id });
-      await pushQueuedCommand(state, env, device.id);
+      send(socket, {
+        type: "command_result_ack", ok: true, accepted: true, command_id: input.command_id,
+        ...(result.discarded ? { discarded: true } : {}),
+      });
+      if (!result.discarded) await pushQueuedCommand(state, env, device.id);
       return;
     }
     throw new HttpError(400, "连接消息类型无效");
@@ -480,6 +509,15 @@ export async function handleDeviceMessage(state, env, socket, message) {
       });
     } catch {}
     if (status === 401 || status === 403) supersede(socket, "authentication failed");
+  } finally {
+    if (acceptedEvent) {
+      const { item, cleared } = acceptedEvent;
+      const tasks = [statusUpdate(state, () => updateDeviceStatus(dataStore(env), item))];
+      // A stored event can outlive its socket or be replayed with delivery still pending.
+      // Keep the message handler alive after the ACK and let the D1 lease guard each send.
+      if (!cleared && item.routes.length) tasks.push(dispatchEvent(env, item));
+      await Promise.allSettled(tasks);
+    }
   }
 }
 

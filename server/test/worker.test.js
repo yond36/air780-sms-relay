@@ -15,6 +15,7 @@ import { clock, d1Fixture } from "./helpers/d1-sqlite.js";
 const BASE = "https://relay.example";
 const ADMIN = "/api/v1/admin";
 const PASSWORD = "a-local-test-password";
+const CLAIM_CODE = "01234567";
 
 function fixture(t) {
   const { db, env } = d1Fixture(t, {
@@ -24,10 +25,11 @@ function fixture(t) {
   });
   const store = dataStore(env);
   let cookie;
-  async function request(path, { method = "GET", body, token, authenticated = true } = {}) {
+  async function request(path, { method = "GET", body, token, code, authenticated = true } = {}) {
     const headers = {};
     if (body !== undefined) headers["Content-Type"] = "application/json";
     if (token) headers.Authorization = `Bearer ${token}`;
+    if (code !== undefined && code !== null) headers["X-Relay-Claim-Code"] = code;
     if (authenticated && cookie) headers.Cookie = cookie;
     const background = [];
     const response = await worker.fetch(new Request(`${BASE}${path}`, { method, headers, body: JSON.stringify(body) }), env, {
@@ -47,7 +49,17 @@ function fixture(t) {
     assert.equal(result.status, 201, JSON.stringify(result.data));
     return result.data;
   }
-  return { db, env, store, request, login, create };
+  async function decideClaim(claimId, action = "approve") {
+    if (!cookie) await login();
+    const page = await request(`${ADMIN}/device-claims`);
+    assert.equal(page.status, 200, JSON.stringify(page.data));
+    const claim = page.data.items.find((item) => item.id === claimId);
+    assert.ok(claim, "the pending claim must be visible to the test admin");
+    return request(`${ADMIN}/device-claims/${claim.id}/${action}`, {
+      method: "POST", body: { generation: claim.generation, pairing_code: claim.pairing_code },
+    });
+  }
+  return { db, env, store, request, login, create, decideClaim };
 }
 
 const sms = {
@@ -69,24 +81,52 @@ async function webhook(fx, name, url) {
   return (await fx.create("channels", { name, type: "webhook", config })).item;
 }
 
-function register(fx, token, identity_type, identity_value) {
-  return fx.request("/api/v1/devices/register", { method: "POST", token, body: { version: 1, identity_type, identity_value } });
+function register(fx, token, identity_type, identity_value, code = CLAIM_CODE) {
+  return fx.request("/api/v1/devices/register", { method: "POST", token, code, body: { version: 1, identity_type, identity_value } });
 }
 
-test("automatic devices register directly in D1 without a session binding and appear in admin selection", async (t) => {
+async function enroll(fx, token, identity_type, identity_value) {
+  const pending = await register(fx, token, identity_type, identity_value);
+  assert.equal(pending.status, 202, JSON.stringify(pending.data));
+  assert.equal(pending.data.pending, true);
+  assert.equal(pending.data.state, "pending");
+  const approved = await fx.decideClaim(pending.data.claim_id);
+  assert.equal(approved.status, 200, JSON.stringify(approved.data));
+  assert.equal(approved.data.item.state, "approved");
+  const registered = await register(fx, token, identity_type, identity_value);
+  assert.equal(registered.status, 200, JSON.stringify(registered.data));
+  return registered;
+}
+
+test("automatic HTTP enrollment stays pending without a binding until admin approval and then appears in admin selection", async (t) => {
   const fx = fixture(t);
   const token = newToken();
   const first = await register(fx, token, "imei", "012345678901234");
-  assert.equal(first.status, 201);
+  assert.equal(first.status, 202);
+  assert.equal(first.data.pending, true);
+  assert.equal(first.data.enrollment_pending, true);
+  assert.equal(first.data.state, "pending");
+  assert.equal(first.headers.get("Retry-After"), "60");
   const id = first.data.device_id;
   assert.match(id, /^auto~[A-Za-z0-9_-]{43}$/);
+  assert.equal(await fx.store.get(keys.device(id), "json"), null);
+  assert.equal(fx.db.row("SELECT COUNT(*) AS count FROM device_registry").count, 0);
+  const claim = fx.db.row("SELECT * FROM device_claims WHERE id = ?", first.data.claim_id);
+  assert.equal(claim.token_hash, await digest(token));
+  assert.equal(claim.pairing_code, CLAIM_CODE);
+  assert.equal(claim.expires_at - Date.parse(claim.created_at) / 1000, 24 * 60 * 60);
+  const report = { ...sms, device_id: id };
+  assert.equal((await upload(fx, report, token)).status, 401);
+  await fx.login();
+  assert.deepEqual((await fx.request(`${ADMIN}/devices`)).data.items, []);
+  const approved = await fx.decideClaim(first.data.claim_id);
+  assert.equal(approved.status, 200, JSON.stringify(approved.data));
+  assert.equal(approved.data.item.state, "approved");
+  assert.deepEqual((await register(fx, token, "imei", " 012345678901234 ")).data, { ok: true, device_id: id });
   assert.equal((await fx.store.get(keys.device(id), "json")).id, id);
   assert.equal(fx.db.row("SELECT COUNT(*) AS count FROM device_registry").count, 1);
-  assert.deepEqual((await register(fx, token, "imei", " 012345678901234 ")).data, { ok: true, device_id: id });
-  const report = { ...sms, device_id: id };
   assert.equal((await upload(fx, report, token)).status, 202);
   assert.equal((await upload(fx, report, token)).status, 200);
-  await fx.login();
   const item = (await fx.request(`${ADMIN}/devices`)).data.items[0];
   assert.equal(item.identity_value, "012345678901234");
   assert.equal(item.name, "设备 1234");
@@ -101,19 +141,28 @@ test("automatic devices register directly in D1 without a session binding and ap
   assert.equal((await fx.request(`${ADMIN}/events?${new URLSearchParams({ device_id: id })}`)).data.items[0].device_id, id);
 });
 
-test("hardware claim is atomic and disabled, rebound or deleted devices reject superseded credentials", async (t) => {
+test("hardware approval is atomic and disabled, rebound or deleted devices reject unauthorized credentials", async (t) => {
   const fx = fixture(t);
   const tokens = [newToken(), newToken()];
   const results = await Promise.all([
     register(fx, tokens[0], "sn", "test-sn-003"),
     register(fx, tokens[1], "sn", " TEST-SN-003 "),
   ]);
-  assert.deepEqual(results.map((result) => result.status).sort(), [201, 409]);
-  const winner = results.findIndex((result) => result.status === 201);
+  assert.deepEqual(results.map((result) => result.status), [202, 202]);
+  assert.equal(results[0].data.device_id, results[1].data.device_id);
+  assert.notEqual(results[0].data.claim_id, results[1].data.claim_id);
+  assert.equal(fx.db.row("SELECT COUNT(*) AS count FROM device_registry").count, 0);
+  await fx.login();
+  const decisions = await Promise.all(results.map((result) => fx.decideClaim(result.data.claim_id)));
+  assert.deepEqual(decisions.map((result) => result.status).sort(), [200, 409]);
+  const winner = decisions.findIndex((result) => result.status === 200);
   const id = results[winner].data.device_id;
   const token = tokens[winner];
   const report = { ...sms, device_id: id };
-  await fx.login();
+  assert.equal((await fx.store.getDeviceRecord(id)).hash, await digest(token));
+  assert.equal((await register(fx, token, "sn", "test-sn-003")).status, 200);
+  assert.equal((await register(fx, tokens[1 - winner], "sn", "test-sn-003")).status, 409);
+  assert.equal((await upload(fx, report, tokens[1 - winner])).status, 401);
   const path = `${ADMIN}/devices/${id}`;
   assert.equal((await fx.request(path)).data.item.identity_value, "TEST-SN-003");
   assert.equal((await fx.request(`${path}/rebind`, { method: "POST", authenticated: false })).status, 401);
@@ -126,26 +175,46 @@ test("hardware claim is atomic and disabled, rebound or deleted devices reject s
   assert.equal((await upload(fx, report, token)).status, 401);
   assert.equal((await register(fx, token, "sn", "test-sn-003")).status, 409);
   const replacement = newToken();
+  const pendingRebind = await register(fx, replacement, "sn", "test-sn-003");
+  assert.equal(pendingRebind.status, 202);
+  assert.equal((await upload(fx, report, replacement)).status, 401);
+  const rebound = await fx.decideClaim(pendingRebind.data.claim_id);
+  assert.equal(rebound.status, 200, JSON.stringify(rebound.data));
+  assert.equal(rebound.data.item.purpose, "rebind");
   assert.deepEqual((await register(fx, replacement, "sn", "test-sn-003")).data, { ok: true, device_id: id });
+  assert.equal((await register(fx, token, "sn", "test-sn-003")).status, 409);
   assert.equal((await fx.request(path)).data.item.name, "已命名设备");
   assert.equal((await upload(fx, report, replacement)).status, 202);
   assert.equal((await fx.request(path, { method: "DELETE" })).status, 200);
   assert.equal((await fx.request(path, { method: "DELETE" })).status, 200);
-  assert.equal((await register(fx, replacement, "sn", "test-sn-003")).status, 410);
+  const pendingRestore = await register(fx, replacement, "sn", "test-sn-003");
+  assert.equal(pendingRestore.status, 202);
+  assert.equal(fx.db.row("SELECT purpose FROM device_claims WHERE id = ?", pendingRestore.data.claim_id).purpose, "restore");
+  assert.equal((await fx.store.getDeviceRecord(id)).deleted, true, "a restore request cannot revive a deleted device");
   assert.equal((await upload(fx, report, replacement)).status, 403);
   assert.equal(await fx.store.get(keys.latest(id), "json"), null);
 });
 
-test("a failed D1 registration leaves no partial binding and can be retried", async (t) => {
+test("a failed D1 claim or approval leaves no partial binding and can be retried", async (t) => {
   const fx = fixture(t);
   const token = newToken();
-  fx.db.failSql = (sql) => sql.includes("INSERT INTO device_registry");
+  fx.db.failSql = (sql) => sql.includes("INSERT INTO device_claims");
   assert.equal((await register(fx, token, "sn", "D1-REGISTRATION-RETRY")).status, 503);
+  assert.equal(fx.db.row("SELECT COUNT(*) AS count FROM device_claims").count, 0);
   assert.equal(fx.db.row("SELECT COUNT(*) AS count FROM device_registry").count, 0);
   assert.equal(fx.db.row("SELECT COUNT(*) AS count FROM relay_records").count, 0);
   fx.db.failSql = undefined;
+  const pending = await register(fx, token, "sn", "D1-REGISTRATION-RETRY");
+  assert.equal(pending.status, 202);
+  fx.db.failSql = (sql) => sql.includes("INSERT INTO device_registry");
+  assert.equal((await fx.decideClaim(pending.data.claim_id)).status, 503);
+  assert.equal(fx.db.row("SELECT state FROM device_claims WHERE id = ?", pending.data.claim_id).state, "pending");
+  assert.equal(fx.db.row("SELECT COUNT(*) AS count FROM device_registry").count, 0);
+  assert.equal(fx.db.row("SELECT COUNT(*) AS count FROM relay_records").count, 0);
+  fx.db.failSql = undefined;
+  assert.equal((await fx.decideClaim(pending.data.claim_id)).status, 200);
   const retried = await register(fx, token, "sn", "D1-REGISTRATION-RETRY");
-  assert.equal(retried.status, 201);
+  assert.equal(retried.status, 200);
   assert.equal((await upload(fx, { ...sms, device_id: retried.data.device_id }, token)).status, 202);
 });
 
@@ -165,12 +234,16 @@ test("admin storage status reports only D1 counts and removed migration endpoint
   }
 });
 
-test("registration requires a valid identifier and applies the source limit", async (t) => {
+test("registration requires a valid identifier and decimal8 pairing code and applies the source limit", async (t) => {
   const fx = fixture(t);
   const token = newToken();
   assert.equal((await register(fx, undefined, "imei", "012345678901234")).status, 401);
   assert.equal((await register(fx, token, "imei", "000000000000000")).status, 400);
   assert.equal((await register(fx, token, "sn", "无效标识")).status, 400);
+  for (const code of [null, "", "1234567", "123456789", "1234567x"]) {
+    assert.equal((await register(fx, token, "imei", "012345678901234", code)).status, 400);
+  }
+  assert.equal(fx.db.row("SELECT COUNT(*) AS count FROM device_claims").count, 0);
   fx.env.RELAY_REGISTRATION_LIMIT = { async limit() { return { success: false }; } };
   const result = await register(fx, token, "imei", "012345678901234");
   assert.equal(result.status, 429);
@@ -181,15 +254,17 @@ test("an authenticated enrollment replay skips registry writes and does not cons
   const fx = fixture(t);
   const token = newToken();
   const identity = "D1-FAST-ENROLLMENT";
-  assert.equal((await register(fx, token, "sn", identity)).status, 201);
+  await enroll(fx, token, "sn", identity);
   const before = fx.db.rows("SELECT * FROM device_registry");
+  const claims = fx.db.rows("SELECT * FROM device_claims");
   let limits = 0;
   fx.env.RELAY_REGISTRATION_LIMIT = { async limit() { limits++; return { success: false }; } };
   fx.db.failSql = (sql) => sql.includes("INSERT INTO device_registry") || sql.includes("INSERT INTO relay_records");
-  const replay = await register(fx, token, "sn", ` ${identity.toLowerCase()} `);
+  const replay = await register(fx, token, "sn", ` ${identity.toLowerCase()} `, null);
   assert.equal(replay.status, 200);
   assert.equal(limits, 0);
   assert.deepEqual(fx.db.rows("SELECT * FROM device_registry"), before);
+  assert.deepEqual(fx.db.rows("SELECT * FROM device_claims"), claims);
   assert.equal((await register(fx, newToken(), "sn", "D1-NEW-LIMITED-ENROLLMENT")).status, 429);
   assert.equal(limits, 1);
   assert.equal(fx.db.row("SELECT COUNT(*) AS count FROM device_registry").count, 1);
@@ -363,6 +438,47 @@ test("channel credentials remain hidden and routes retry independently", async (
   assert.equal(calls.filter(({ hostname }) => hostname === "two.example").length, 2);
 });
 
+test("Gotify is available in channel settings and delivers test messages and SMS notifications", async (t) => {
+  const fx = fixture(t);
+  await fx.login();
+  const meta = await fx.request(`${ADMIN}/meta`);
+  assert.equal(meta.data.channel_types.gotify.label, "Gotify");
+
+  const appToken = "fixture-gotify-application-token";
+  const { item: channel } = await fx.create("channels", {
+    name: "Gotify", type: "gotify", config: { baseUrl: "https://gotify.example.test/relay/", appToken, priority: 5 },
+  });
+  assert.deepEqual(channel.config, { priority: 5 });
+  assert.deepEqual(channel.secret_fields, ["baseUrl", "appToken"]);
+  const channelPath = `${ADMIN}/channels/${channel.id}`;
+  const updated = await fx.request(channelPath, {
+    method: "PUT", body: { name: channel.name, type: channel.type, config: { priority: 0 } },
+  });
+  assert.equal(updated.status, 200);
+  assert.deepEqual(updated.data.item.config, { priority: 0 });
+  assert.ok(!JSON.stringify(fx.db.rows("SELECT * FROM relay_records")).includes(appToken));
+
+  const { token } = await fx.create("devices", { id: sms.device_id, name: "接收终端" });
+  const { item: template } = await fx.create("templates", { name: "短信格式", title: "{{DEVICE_NAME}}", body: "{{FROM}}\n{{SMS}}" });
+  await fx.create("rules", { name: "短信转发到 Gotify", event_types: [sms.type], template_id: template.id, channel_ids: [channel.id] });
+
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    calls.push({ url, method: init.method, appToken: new Headers(init.headers).get("X-Gotify-Key"), body: JSON.parse(init.body) });
+    return Response.json({ id: calls.length });
+  });
+  const tested = await fx.request(`${channelPath}/test`, { method: "POST", body: { title: "试发", body: "Gotify 渠道已连接" } });
+  assert.equal(tested.status, 200);
+  assert.equal((await upload(fx, sms, token)).status, 202);
+  assert.equal((await fx.request(`${ADMIN}/events/${sms.device_id}/${sms.event_id}`)).data.item.delivery_status, "delivered");
+
+  const request = { url: "https://gotify.example.test/relay/message", method: "POST", appToken };
+  assert.deepEqual(calls, [
+    { ...request, body: { title: "试发", message: "Gotify 渠道已连接", priority: 0 } },
+    { ...request, body: { title: "接收终端", message: `${sms.data.sender}\n${sms.data.content}`, priority: 0 } },
+  ]);
+});
+
 test("a failed pending write is repaired before acknowledging the replay", async (t) => {
   const fx = fixture(t);
   await fx.login();
@@ -376,7 +492,8 @@ test("a failed pending write is repaired before acknowledging the replay", async
     outgoing++;
     return new Response("{}");
   };
-  fx.db.failSql = (sql, params) => sql.includes("INSERT INTO relay_records") && String(params[0]).startsWith("pending:");
+  const pendingKey = keys.pending(sms.device_id, sms.event_id);
+  fx.db.failSql = (sql, params) => sql.includes("INSERT INTO relay_records") && params.includes(pendingKey);
   assert.equal((await upload(fx, sms, token)).status, 503);
   assert.ok(await fx.store.get(keys.event(sms.device_id, sms.event_id), "json"));
   assert.equal(outgoing, 0);

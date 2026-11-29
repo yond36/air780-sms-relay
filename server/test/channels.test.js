@@ -17,6 +17,7 @@ const configs = {
   feishu_app: { appId: "cli_fixture", appSecret: secret, receiveIdType: "chat_id", receiveId: "oc_fixture" },
   email: { from: "notify@example.test", to: "recipient@example.test" },
   bark: { deviceKey: secret, baseUrl: "https://bark.example.test/relay/" },
+  gotify: { baseUrl: "https://gotify.example.test/relay/", appToken: secret },
   webhook: { url: "https://webhook.example.test/endpoint" },
   telegram: { botToken: "123456:fixture_token", chatId: "-1001234567890" },
   serverchan: { sendKey: "SCTfixture" },
@@ -312,6 +313,31 @@ test("Bark sends the JSON /push request and checks the APNs payload size", async
   assert.equal(upstream.code, "500");
   assert.equal(upstream.retryable, true);
   safeError(upstream);
+});
+
+test("Gotify validates its server address, app token and priority", () => {
+  assert.throws(() => validateChannelConfig("gotify", { ...configs.gotify, baseUrl: "http://gotify.example.test" }), /有效 HTTPS 地址/);
+  assert.throws(() => validateChannelConfig("gotify", { ...configs.gotify, baseUrl: `${configs.gotify.baseUrl}?token=${secret}` }), /不能包含查询参数/);
+  assert.throws(() => validateChannelConfig("gotify", { ...configs.gotify, appToken: "invalid token" }), /应用 Token 格式无效/);
+  assert.throws(() => validateChannelConfig("gotify", { ...configs.gotify, priority: 1.5 }), /优先级须为整数/);
+});
+
+test("Gotify posts JSON to the configured base path with the application token", async () => {
+  const mock = mockFetch(json({ id: 1 }), json({ id: 2 }), json({ error: secret }, 401));
+  assert.deepEqual(await send("gotify", mock), success);
+  assert.deepEqual(await send("gotify", mock, { ...configs.gotify, priority: "0" }, { title: message.title, body: "" }), success);
+  const denied = await send("gotify", mock, { ...configs.gotify, priority: -1 });
+  assert.equal(denied.status, 401);
+  assert.equal(denied.retryable, false);
+  safeError(denied);
+
+  const [call, titleOnly, rejected] = mock.calls;
+  assert.equal(call.url.href, "https://gotify.example.test/relay/message");
+  assert.equal(call.method, "POST");
+  assert.equal(call.headers.get("X-Gotify-Key"), secret);
+  assert.deepEqual(jsonBody(call), { title: message.title, message: message.body });
+  assert.deepEqual(jsonBody(titleOnly), { title: message.title, message: message.title, priority: 0 });
+  assert.equal(jsonBody(rejected).priority, -1);
 });
 
 test("Webhook expands nested JSON values and preserves static destination and headers", async () => {

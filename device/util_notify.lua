@@ -1,11 +1,11 @@
 local util_notify = {}
--- 每设备静态模块由离线部署工具提供；应用不生成、修改或恢复凭据。
-local auth = require "device_auth"
+-- 公共固件在本机 FSKV 持有唯一凭据；旧静态认证模块从不加载。
+local auth = require "util_auth"
 
 local WAKE, WS_READY = "DEVICE_EVENTS_QUEUED", "DEVICE_WS_READY"
 local IMPORTANT_PREFIX, NORMAL_PREFIX = "ev1h-", "ev1l-"
 local MAX_RECORDS, PRIORITY_RESERVE, MAX_BODY_BYTES = 32, 24, 4095
-local MAX_SEQUENCE, AUTO_ID_BYTES, TOKEN_BYTES, SCOPE_BYTES = 2147483647, 48, 43, 40
+local MAX_SEQUENCE, AUTO_ID_BYTES, SCOPE_BYTES = 2147483647, 48, 40
 local BINDING_BYTES = AUTO_ID_BYTES + 2 - #"false"
 local BACKOFF_MIN, BACKOFF_MAX = 5000, 300000
 local KINDS = {
@@ -24,17 +24,6 @@ local KINDS = {
 local pending = {}
 local sequence = 0
 local ready, boot_nonce, destination
-
-local function validToken(value)
-    return type(value) == "string" and #value == TOKEN_BYTES and value:match("^[A-Za-z0-9_%-]+$") ~= nil
-end
-
-local function sha256(value)
-    local digest = crypto and crypto.sha256 and crypto.sha256(value)
-    if type(digest) == "string" and #digest == 64 and digest:match("^[A-Fa-f0-9]+$") then
-        return digest:lower()
-    end
-end
 
 local function encodeJson(value)
     local ok, body = pcall(json.encode, value)
@@ -87,27 +76,6 @@ function util_notify.add(kind, data, status, occurred_at)
     pending[#pending + 1] = { id = id, important = important, body = body, device_id = false }
     sys.publish(WAKE)
     return true
-end
-
-local function normalizeIdentity(kind, value)
-    if type(value) ~= "string" then return end
-    value = value:match("^%s*(.-)%s*$")
-    if kind == "imei" then
-        if #value == 15 and value ~= "000000000000000" and value:match("^[0-9]+$") then return value end
-    elseif kind == "sn" then
-        value = value:upper()
-        if #value >= 3 and #value <= 64 and value:match("^[A-Z0-9][A-Z0-9_.%-]+$") then return value end
-    end
-end
-
-local function automaticId(kind, value)
-    local hex = sha256(kind .. ":" .. value)
-    if not hex or not crypto.base64_encode then return end
-    local raw = hex:gsub("..", function(pair) return string.char(tonumber(pair, 16)) end)
-    local token = crypto.base64_encode(raw)
-    if type(token) ~= "string" then return end
-    token = token:gsub("%+", "-"):gsub("/", "_"):gsub("=+$", "")
-    if validToken(token) then return "auto~" .. token end
 end
 
 local function eventBody(item, client)
@@ -173,70 +141,64 @@ local function sendLoop(client)
     end
 end
 
-local function serverBase(url)
-    if type(url) ~= "string" or url:find("[%c%s?#\\]") then return end
-    local authority, path = url:match("^https://([^/]+)(.*)$")
-    if not authority then return end
-    local host, port = authority:match("^([A-Za-z0-9.%-]+):([0-9]+)$")
-    host = host or authority:match("^([A-Za-z0-9.%-]+)$")
-    -- 使用域名，使 LuatOS 校验服务端证书的主机名。
-    if not host or #host > 253 or not host:find("[A-Za-z]") then return end
-    port = tonumber(port)
-    if port and (port < 1 or port > 65535) then return end
-    local suffix = port and port ~= 443 and ":" .. port or ""
-    return "https://" .. host:lower() .. suffix .. (path:gsub("/+$", ""))
-end
-
 local function getDestination()
-    local base = serverBase(config.SERVER_URL)
+    local base = auth.serverBase(config.SERVER_URL)
     if not base then return nil, "请配置事件服务的 HTTPS 基础地址" end
-    if type(auth) ~= "table" or auth.server_url ~= base or serverBase(auth.server_url) ~= auth.server_url
-        or (auth.identity_type ~= "imei" and auth.identity_type ~= "sn")
-        or normalizeIdentity(auth.identity_type, auth.identity_value) ~= auth.identity_value
-        or auth.identity_value == nil or not validToken(auth.token) then
-        return nil, "静态设备凭据无效或与服务地址不匹配"
+    local fallback = auth.serverBase(config.WSS_FALLBACK_URL)
+    if config.WSS_FALLBACK_URL and config.WSS_FALLBACK_URL ~= "" and not fallback then
+        log.warn("util_notify", "备用 WSS 地址无效，仅使用主入口")
     end
     local ca = config.SERVER_CA_PEM
     if ca == nil or ca == "" then ca = require "server_ca" end
     if type(ca) ~= "string" or not ca:find("-----BEGIN CERTIFICATE-----", 1, true) then
         return nil, "事件服务的 CA PEM 无效"
     end
-    local digest = sha256(base)
-    local kind, value, token = auth.identity_type, auth.identity_value, auth.token
-    local id = automaticId(kind, value)
-    if not digest or not id then return nil, "无法推导事件服务和设备标识" end
+    local digest = auth.sha256(base)
+    if not digest then return nil, "无法推导事件服务标识" end
     local scope = digest:sub(1, SCOPE_BYTES)
-    local client = { base = base, ca = ca, scope = scope }
+    local authentication = auth.new(base)
+    local kind, value, id, token, pairing_code, preparation_failure
+    local client = { base = base, fallback = fallback, ca = ca, scope = scope, prepared = false }
     client.is_current = function()
-        return destination == client and serverBase(config.SERVER_URL) == base
-            and auth.server_url == base and auth.identity_type == kind and auth.identity_value == value and auth.token == token
-            and client.base == base and client.scope == scope and client.ca == ca
-            and (not client.prepared or (client.identity_type == kind and client.identity_value == value
-                and client.device_id == id and client.token == token))
+        if destination ~= client or auth.serverBase(config.SERVER_URL) ~= base
+            or auth.serverBase(config.WSS_FALLBACK_URL) ~= fallback or client.fallback ~= fallback
+            or client.base ~= base or client.scope ~= scope or client.ca ~= ca then return false end
+        if not kind then
+            return not client.prepared and client.identity_type == nil and client.identity_value == nil
+                and client.device_id == nil and client.token == nil and client.pairing_code == nil
+        end
+        return client.prepared == true and client.identity_type == kind and client.identity_value == value
+            and client.device_id == id and client.token == token and client.pairing_code == pairing_code
     end
     client.prepare = function()
-        if not client.is_current() then return false, "服务或静态凭据已变更" end
-        local read = mobile and mobile[kind]
-        local ok, actual = false, nil
-        if type(read) == "function" then ok, actual = pcall(read) end
-        actual = ok and normalizeIdentity(kind, actual) or nil
-        if not actual then return false, "等待预置身份对应的模组标识就绪" end
-        if actual ~= value then return false, "模组身份与静态设备凭据不匹配" end
-        client.identity_type, client.identity_value, client.device_id, client.token = kind, value, id, token
-        client.prepared = true
-        return true
+        if preparation_failure then return false, preparation_failure end
+        if not client.is_current() then return false, "服务或本地凭据归属已变更" end
+        local ok, credential, err = pcall(authentication.prepare)
+        if not ok then
+            preparation_failure = "auth_prepare_exception"
+            return false, preparation_failure
+        end
+        if not credential then return false, err end
+        kind, value, id, token, pairing_code = credential.identity_type, credential.identity_value,
+            credential.device_id, credential.token, credential.pairing_code
+        client.identity_type, client.identity_value, client.device_id = kind, value, id
+        client.token, client.pairing_code, client.prepared = token, pairing_code, true
+        return client.is_current()
     end
     return client
 end
 
-function util_notify.init()
+function util_notify.init(client_version)
     if ready then return end
     ready = true
     log.info("util_notify", "应用事件队列仅在 RAM，重启丢弃", "capacity", MAX_RECORDS)
     local err
     destination, err = getDestination()
     if destination then
-        destination.transport = require("util_transport").start(destination)
+        -- 开机即选择身份、初始化并核对本地凭据，不等联网；身份尚未就绪时由重连任务再准备。
+        local prepared, preparation_error = destination.prepare()
+        if not prepared then log.warn("util_notify", "本地设备凭据未就绪", preparation_error) end
+        destination.transport = require("util_transport").start(destination, client_version)
         sys.taskInit(sendLoop, destination)
     else
         log.error("util_notify", err)

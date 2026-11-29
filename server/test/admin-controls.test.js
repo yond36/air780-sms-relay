@@ -18,12 +18,22 @@ const readmeSource = readFileSync(new URL("../../README.md", import.meta.url), "
 const nextTurn = () => new Promise(setImmediate);
 
 // Run the shipped UI script with the small DOM surface needed by admin-view regressions.
-async function adminUi(route, title, { deviceItems = [], statusRefreshMs } = {}) {
+async function adminUi(route, title, { deviceItems = [], claimItems = [], statusRefreshMs } = {}) {
   class Element extends EventTarget {
     constructor(tag) { super(); this.tag = tag; }
     children = [];
+    parentNode = null;
     className = "";
-    classList = { add: (...names) => { this.className = [this.className, ...names].join(" "); } };
+    classList = {
+      add: (...names) => { this.className = [...new Set([...this.className.split(" "), ...names])].filter(Boolean).join(" "); },
+      toggle: (name, force) => {
+        const classes = new Set(this.className.split(" ").filter(Boolean));
+        const enabled = force ?? !classes.has(name);
+        if (enabled) classes.add(name); else classes.delete(name);
+        this.className = [...classes].join(" ");
+        return enabled;
+      },
+    };
     attributes = new Map();
     dataset = {};
     disabled = false;
@@ -41,8 +51,8 @@ async function adminUi(route, title, { deviceItems = [], statusRefreshMs } = {})
     get selectedOptions() { return this.children.filter((option) => option.value === this.value); }
     setAttribute(name, value) { this.attributes.set(name, String(value)); }
     getAttribute(name) { return this.attributes.get(name); }
-    append(...nodes) { this.children.push(...nodes); }
-    prepend(...nodes) { this.children.unshift(...nodes); }
+    append(...nodes) { for (const node of nodes) { if (node instanceof Element) node.parentNode = this; this.children.push(node); } }
+    prepend(...nodes) { for (const node of nodes) if (node instanceof Element) node.parentNode = this; this.children.unshift(...nodes); }
     replaceChildren(...nodes) { this.textContent = ""; this.append(...nodes); }
     descendants() {
       return this.children.flatMap((child) => child instanceof Element ? [child, ...child.descendants()] : []);
@@ -51,6 +61,7 @@ async function adminUi(route, title, { deviceItems = [], statusRefreshMs } = {})
     querySelector(selector) { return this.descendants().find((node) => node.className.split(" ").includes(selector.slice(1))); }
     focus() { document.activeElement = this; }
     showModal() { this.open = true; }
+    close() { this.open = false; this.dispatchEvent(new Event("close")); }
   }
 
   const ids = new Map();
@@ -86,6 +97,18 @@ async function adminUi(route, title, { deviceItems = [], statusRefreshMs } = {})
     calls.push([method, url.pathname, input]);
     if (url.pathname === `${ADMIN}/meta`) return Response.json({ event_types: [] });
     if (url.pathname === `${ADMIN}/devices`) return Response.json({ items: deviceItems });
+    if (url.pathname === `${ADMIN}/device-claims`) return Response.json({ items: claimItems, cursor: null });
+    const claimDecision = url.pathname.match(new RegExp(`^${ADMIN}/device-claims/([^/]+)/(approve|reject|reopen)$`));
+    if (claimDecision && method === "POST") {
+      const [, id, action] = claimDecision;
+      const item = claimItems.find((entry) => entry.id === decodeURIComponent(id));
+      if (!item || input.generation !== item.generation || input.pairing_code !== item.pairing_code) {
+        return Response.json({ error: "配对码或认领版本不匹配" }, { status: 409 });
+      }
+      item.state = action === "approve" ? "approved" : action === "reject" ? "rejected" : "pending";
+      if (action === "reopen") item.generation++;
+      return Response.json({ ok: true, item: structuredClone(item) });
+    }
     if (["events", "sms"].some((name) => url.pathname === `${ADMIN}/${name}`)) return Response.json({ items: [] });
     if (url.pathname === `${ADMIN}/retention`) {
       if (method === "PUT") {
@@ -145,11 +168,12 @@ function fixture(t) {
     RELAY_REGISTRATION_LIMIT: { async limit() { return { success: true }; } },
   });
   let cookie;
-  async function request(path, { method = "GET", body, authenticated = true, origin, token } = {}) {
+  async function request(path, { method = "GET", body, authenticated = true, origin, token, headers = {} } = {}) {
     const background = [];
     const response = await worker.fetch(new Request(`${ORIGIN}${path}`, {
       method,
       headers: {
+        ...headers,
         ...(body === undefined ? {} : { "Content-Type": "application/json" }),
         ...(authenticated && cookie ? { Cookie: cookie } : {}),
         ...(origin ? { Origin: origin } : {}),
@@ -160,12 +184,16 @@ function fixture(t) {
     await Promise.all(background);
     return { status: response.status, data: await response.json() };
   }
-  async function login() {
+  async function login(origin) {
     const response = await worker.fetch(new Request(`${ORIGIN}${ADMIN}/login`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: PASSWORD }),
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(origin ? { Origin: origin } : {}) },
+      body: JSON.stringify({ password: PASSWORD }),
     }), env, { waitUntil() {} });
     assert.equal(response.status, 200);
-    cookie = response.headers.get("Set-Cookie").split(";")[0];
+    const setCookie = response.headers.get("Set-Cookie");
+    cookie = setCookie.split(";")[0];
+    return setCookie;
   }
   return { db, env, store: dataStore(env), request, login };
 }
@@ -198,17 +226,24 @@ test("channel test notifications use generic relay branding by default", async (
 test("device list shows WSS connection state without duplicating the cellular registration snapshot", async () => {
   const devices = [
     { id: "online-unregistered", name: "在线设备", enabled: true, last_seen: "2026-11-21T12:00:00.000Z",
-      connection: { state: "online", event_ready: true, command_ready: true, usable_slots: 5, quarantined_slots: 1 },
+      connection: { state: "online", event_ready: true, command_ready: true, usable_slots: 5, quarantined_slots: 1,
+        client_version: "1.1.5-3gnet" },
       status: { operator: "运营商甲", network_state: "网络未注册", rsrp_dbm: -71 } },
     { id: "offline-registered", name: "离线设备", enabled: true, last_seen: "2026-11-21T11:00:00.000Z",
-      connection: { state: "offline" }, status: { operator: "运营商乙", network_state: "网络已注册", rsrp_dbm: -88 } },
+      connection: { state: "offline", client_version: "1.1.5" },
+      status: { operator: "运营商乙", network_state: "网络已注册", rsrp_dbm: -88 } },
     { id: "unknown-presence", name: "状态待确认设备", enabled: true, last_seen: "2026-11-21T10:00:00.000Z",
       connection: { state: "unknown", event_ready: false, command_ready: false }, status: {} },
   ];
   const before = structuredClone(devices);
   const { byId } = await adminUi("devices", "设备", { deviceItems: devices });
-  const text = byId("page-content").textContent;
+  const page = byId("page-content");
+  const text = page.textContent;
+  const versions = page.descendants()
+    .filter((node) => node.tag === "p" && node.textContent.startsWith("客户端版本："))
+    .map((node) => node.textContent);
 
+  assert.deepEqual(versions.sort(), ["客户端版本：1.1.5", "客户端版本：1.1.5-3gnet", "客户端版本：未上报"]);
   assert.match(text, /连接在线/);
   assert.match(text, /连接离线/);
   assert.match(text, /连接状态待确认/);
@@ -221,24 +256,105 @@ test("device list shows WSS connection state without duplicating the cellular re
   assert.deepEqual(devices, before);
 });
 
+test("device claims require exact local pairing-code confirmation and never expose tokens", async () => {
+  const claimItems = [
+    { id: "claim-pending-local", generation: 1, device_id: "auto~pending", identity_type: "sn", identity_value: "SN-PENDING",
+      pairing_code: "00123456", purpose: "initial", state: "pending", created_at: "2026-11-21T10:00:00.000Z", expires_at: 1795276800 },
+    { id: "claim-rejected-local", generation: 2, device_id: "auto~rejected", identity_type: "imei", identity_value: "000000000000001",
+      pairing_code: "87654321", purpose: "rebind", state: "rejected", created_at: "2026-11-21T09:00:00.000Z", expires_at: 1795276800 },
+    { id: "claim-expired-local", generation: 1, device_id: "auto~expired", identity_type: "sn", identity_value: "SN-EXPIRED",
+      pairing_code: "00000009", purpose: "restore", state: "expired", created_at: "2026-11-20T09:00:00.000Z", expires_at: 1795190400 },
+    { id: "claim-approved-local", generation: 1, device_id: "auto~approved", identity_type: "sn", identity_value: "SN-APPROVED",
+      pairing_code: "00000010", purpose: "initial", state: "approved", created_at: "2026-11-20T09:00:00.000Z", expires_at: 1795190400 },
+  ];
+  const { calls, act, byId } = await adminUi("devices", "设备", { claimItems });
+  const text = byId("page-content").textContent;
+  assert.match(text, /待批准设备认领/);
+  assert.match(text, /SN-PENDING/);
+  assert.match(text, /00123456/);
+  assert.match(text, /SN-EXPIRED/);
+  const claimPanel = byId("page-content").descendants().find((node) => node.className.includes("device-claims-list"))?.parentNode;
+  assert.ok(claimPanel);
+  assert.doesNotMatch(claimPanel.textContent, /SN-APPROVED/);
+  assert.doesNotMatch(claimPanel.textContent, /token|secret|Bearer/i);
+
+  const approve = claimPanel.descendants().find((node) => node.tag === "button" && node.textContent === "核对配对码并批准");
+  assert.ok(approve);
+  await act(approve, "click");
+  const dialog = byId("dialog-content");
+  assert.match(dialog.textContent, /设备串口日志中的配对码|配对码/);
+  const fieldLabel = dialog.descendants().find((node) => node.tag === "label" && node.textContent === "输入设备显示的 8 位配对码");
+  const pairing = dialog.descendants().find((node) => node.id === fieldLabel.htmlFor);
+  pairing.value = "00123457";
+  const form = dialog.descendants().find((node) => node.tag === "form");
+  await act(form, "submit");
+  assert.ok(dialog.textContent.includes("配对码不匹配"));
+  assert.equal(calls.filter(([method]) => method === "POST").length, 0);
+
+  pairing.value = "00123456";
+  await act(form, "submit");
+  assert.deepEqual(calls.find(([method, path]) => method === "POST" && path.endsWith("/approve"))[2],
+    { generation: 1, pairing_code: "00123456" });
+  assert.ok(!JSON.stringify(calls).includes("token"));
+  assert.doesNotMatch(byId("page-content").textContent, /SN-PENDING/);
+});
+
+test("device claim rejection and explicit reopening retain exact pairing-code and generation guards", async () => {
+  const claim = { id: "claim-local-lifecycle", generation: 3, device_id: "auto~lifecycle", identity_type: "sn", identity_value: "SN-LIFECYCLE",
+    pairing_code: "00000123", purpose: "initial", state: "pending", created_at: "2026-11-21T10:00:00.000Z", expires_at: 1795276800 };
+  const { calls, act, byId } = await adminUi("devices", "设备", { claimItems: [claim] });
+  const control = (root, tag, text) => root.descendants().find((node) => node.tag === tag && node.textContent === text);
+  const decide = async (label, correctCode) => {
+    const button = control(byId("page-content"), "button", label);
+    assert.ok(button);
+    await act(button, "click");
+    const dialog = byId("dialog-content");
+    const field = control(dialog, "label", "输入设备显示的 8 位配对码");
+    const pairing = dialog.descendants().find((node) => node.id === field.htmlFor);
+    const form = dialog.descendants().find((node) => node.tag === "form");
+    const before = calls.filter(([method]) => method === "POST").length;
+    pairing.value = "00000124";
+    await act(form, "submit");
+    assert.equal(calls.filter(([method]) => method === "POST").length, before);
+    pairing.value = correctCode;
+    await act(form, "submit");
+  };
+  await decide("拒绝", claim.pairing_code);
+  assert.equal(claim.state, "rejected");
+  assert.match(byId("page-content").textContent, /已拒绝/);
+  await decide("允许重新申请", claim.pairing_code);
+  assert.equal(claim.state, "pending");
+  assert.equal(claim.generation, 4);
+  assert.deepEqual(calls.filter(([method]) => method === "POST").map(([, path, body]) => [path.split("/").at(-1), body]), [
+    ["reject", { generation: 3, pairing_code: "00000123" }],
+    ["reopen", { generation: 3, pairing_code: "00000123" }],
+  ]);
+  assert.match(byId("page-content").textContent, /待审批/);
+});
+
 test("visible device status refreshes automatically and pauses while the page is hidden", async () => {
   const device = { id: "heartbeat-device", name: "心跳设备", enabled: true,
     connection: { id: "active-session", session_id: "active-session", state: "online", event_ready: true, command_ready: true },
     status: { operator: "测试运营商", rsrp_dbm: -80 } };
   const { calls, timers, byId, document, window } = await adminUi("devices", "设备", { deviceItems: [device], statusRefreshMs: 5 });
   const devicesReads = () => calls.filter(([, path]) => path === `${ADMIN}/devices`).length;
+  const claimReads = () => calls.filter(([, path]) => path === `${ADMIN}/device-claims`).length;
   assert.equal(devicesReads(), 1);
+  assert.equal(claimReads(), 1);
   const refresh = timers.find((timer) => timer.delay === 5 && !timer.cleared);
   assert.ok(refresh);
   await new Promise((resolve) => globalThis.setTimeout(resolve, 20));
   assert.ok(devicesReads() >= 2);
+  assert.ok(claimReads() >= 2);
   assert.match(byId("page-content").textContent, /连接在线/);
 
   document.hidden = true;
   document.dispatchEvent(new Event("visibilitychange"));
   const readsWhenHidden = devicesReads();
+  const claimsWhenHidden = claimReads();
   await new Promise((resolve) => globalThis.setTimeout(resolve, 20));
   assert.equal(devicesReads(), readsWhenHidden);
+  assert.equal(claimReads(), claimsWhenHidden);
   window.dispatchEvent(new Event("pagehide"));
 });
 
@@ -267,6 +383,42 @@ test("boot templates omit only the early unregistered snapshot without changing 
   assert.ok(renderMessage(null, boot("已注册主网")).body.includes("已注册主网"));
   const nonboot = { ...boot(), type: "device.heartbeat" };
   assert.ok(renderMessage(null, nonboot).body.includes("网络未注册"));
+});
+
+test("admin trusts the configured public HTTPS origin through a reverse proxy", async (t) => {
+  const fx = fixture(t);
+  const publicOrigin = "https://edgeone-admin.example";
+  const loginAttempt = (origin, headers) => fx.request(`${ADMIN}/login`, {
+    method: "POST", body: { password: PASSWORD }, authenticated: false, origin, headers,
+  });
+  assert.equal((await loginAttempt(publicOrigin)).status, 403);
+
+  fx.env.ADMIN_PUBLIC_ORIGIN = publicOrigin;
+  await fx.login(ORIGIN);
+  const cookie = await fx.login(publicOrigin);
+  for (const attribute of ["Secure", "HttpOnly", "SameSite=Strict"]) {
+    assert.ok(cookie.split("; ").includes(attribute), `Missing ${attribute} cookie attribute`);
+  }
+
+  const saved = await fx.request(`${ADMIN}/retention`, {
+    method: "PUT", origin: publicOrigin, body: { event_days: 9, sms_days: 40 },
+  });
+  assert.equal(saved.status, 200, JSON.stringify(saved.data));
+  assert.equal(saved.data.event_days, 9);
+  assert.equal(saved.data.sms_days, 40);
+
+  assert.equal((await loginAttempt(`${publicOrigin}:8443`)).status, 403);
+  assert.equal((await loginAttempt(publicOrigin, { "Sec-Fetch-Site": "cross-site" })).status, 403);
+  assert.equal((await loginAttempt("https://other.example", {
+    Forwarded: "host=other.example;proto=https",
+    "X-Forwarded-Host": "other.example",
+    "X-Forwarded-Proto": "https",
+  })).status, 403);
+
+  for (const invalidOrigin of ["http://edgeone-admin.example", `${publicOrigin}/admin`, "https://"]) {
+    fx.env.ADMIN_PUBLIC_ORIGIN = invalidOrigin;
+    assert.equal((await loginAttempt(invalidOrigin)).status, 403);
+  }
 });
 
 test("retention and cleanup routes require admin, same origin, explicit confirmation and valid inputs", async (t) => {
